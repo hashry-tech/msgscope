@@ -4,6 +4,7 @@
 #   make host        msgscope for this machine: it can replay a trace, not record one
 #   make host-test   build and run every C suite and the command-line tests with this machine's gcc
 #   make names       make src/msgnames_gen.h again from the SDP's headers
+#   make tutorial    build the programs of docs/tutorial-live-trace.md into build/x86_64/tutorial
 #   make server      build the fleet server into build/server (needs Go)
 #   make server-test run the Go tests of the fleet server (needs Go)
 #   make web         build the fleet page into web/build (needs Node)
@@ -24,8 +25,15 @@ PROGS := $(DEMOS) $(if $(wildcard src/main.c),msgscope)
 HOST_TESTS := $(wildcard tests/test_*.c)
 HOST_SRC   := $(filter-out src/main.c,$(wildcard src/*.c))
 
-.PHONY: all host host-test clean check-qnx names
+.PHONY: all host host-test clean check-qnx names tutorial
 all: check-qnx $(foreach a,$(QNX_ARCHS),$(addprefix build/$(a)/,$(PROGS)))
+
+# The four programs of docs/tutorial-live-trace.md, for an x86_64 target.
+# Each is one file and includes QNX headers, so there is no laptop build.
+tutorial: check-qnx $(patsubst tutorial/%.c,build/x86_64/tutorial/%,$(wildcard tutorial/*.c))
+build/x86_64/tutorial/%: tutorial/%.c
+	@mkdir -p $(@D)
+	qcc -Vgcc_ntox86_64 $(CFLAGS) -o $@ $<
 
 # The names of message types and error numbers, read from the SDP's headers.
 # The written file is kept in the repo: run this only for a new SDP.

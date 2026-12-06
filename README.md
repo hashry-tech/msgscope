@@ -312,6 +312,10 @@ of this: the stream layout, what each event holds, and the traces that show
 it. [docs/message-types-test.md](docs/message-types-test.md) has the test
 behind the types and results.
 
+Want to build this yourself? [docs/tutorial-live-trace.md](docs/tutorial-live-trace.md)
+is a tutorial that builds a small live tracer in four steps, each one a
+program you run on the target.
+
 ## Many devices
 
 One terminal per device does not go far. With `--push`, a device also sends a
@@ -548,7 +552,8 @@ and how to run them are in [docs/models](docs/models/README.md).
 | `server/` | The fleet server: about 2,000 lines of Go. Its one outside module is a SQLite written in plain Go. |
 | `web/` | The fleet page: about 1,300 lines of SvelteKit. Built to plain files that the server packs in. |
 | `tests/` | The tests, the recorded traces, and stand-ins for `tracelogger` and the fleet server. |
-| `docs/` | The setup guides, the wire format, the measurements, and the TLA+ models. |
+| `docs/` | The setup guides, the tutorial, the wire format, the measurements, and the TLA+ models. |
+| `tutorial/` | The four small programs of the tutorial: a live tracer built in four steps. |
 | `spike/` | The helper programs and scripts used to measure and to check on the target. |
 
 ## Licence
