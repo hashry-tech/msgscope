@@ -8,6 +8,10 @@ of those calls as it finishes: who called whom, what kind of message it was,
 how long it waited, how long the server took, what came back, and who is
 blocked right now.
 
+[![The msgscope demo video](docs/youtube-thumbnail.png)](https://youtu.be/AZCT8b-sr_Y)
+
+Watch the [demo video](https://youtu.be/AZCT8b-sr_Y). It is 2 minutes long.
+
 ```
 # ./msgscope --name demo_client
 TIME          CLIENT               SERVER               TYPE               WAIT   SERVICE     TOTAL  RESULT
