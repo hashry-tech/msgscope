@@ -1,0 +1,12 @@
+build/
+
+# the built page, copied here by `make server` to be packed into the binary
+server/webdist/app/
+
+# the fleet server's data file, wherever it was started
+*.db
+*.db-wal
+*.db-shm
+
+# files the TLA+ model checker leaves beside a spec when a rule breaks
+*_TTrace_*

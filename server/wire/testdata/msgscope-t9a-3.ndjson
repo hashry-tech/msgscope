@@ -1,0 +1,16 @@
+{"k":"hello","v":1,"device":"replay-t9a","run":"6b130033-00006d0a","seq":3,"from_us":36832718,"to_us":37892758,"release":"8.0.0","machine":"x86pc","lost":0,"partial":0,"dropped_batches":0,"calls_in_other":0,"calls_left_out":0,"tail":false}
+{"k":"sum","client":"tracelogger","server":"devb-eide","type":"write","result":"ok","n":1,"total_us":278,"max_us":278}
+{"k":"sum","client":"io-sock","server":"procnto-smp-instr","type":"open","result":"ok","n":9,"total_us":75,"max_us":23}
+{"k":"sum","client":"io-sock","server":"io-usb-otg","type":"open","result":"ok","n":2,"total_us":68,"max_us":50}
+{"k":"sum","client":"io-usb-otg","server":"procnto-smp-instr","type":"open","result":"ok","n":4,"total_us":35,"max_us":12}
+{"k":"sum","client":"io-usb-otg","server":"procnto-smp-instr","type":"devctl","result":"ok","n":2,"total_us":6,"max_us":3}
+{"k":"sum","client":"io-usb-otg","server":"procnto-smp-instr","type":"close","result":"ok","n":2,"total_us":5,"max_us":2}
+{"k":"sum","client":"io-usb-otg","server":"procnto-smp-instr","type":"mem_map","result":"ok","n":2,"total_us":92,"max_us":73}
+{"k":"sum","client":"io-sock","server":"io-usb-otg","type":"msg","result":"ok","n":4,"total_us":810,"max_us":448}
+{"k":"sum","client":"io-sock","server":"procnto-smp-instr","type":"sys_conf","result":"ok","n":4,"total_us":22,"max_us":16}
+{"k":"sum","client":"io-usb-otg","server":"procnto-smp-instr","type":"mem_ctrl","result":"ok","n":2,"total_us":14,"max_us":7}
+{"k":"sum","client":"io-sock","server":"io-usb-otg","type":"close","result":"ok","n":2,"total_us":340,"max_us":177}
+{"k":"sum","client":"io-sock","server":"procnto-smp-instr","type":"close","result":"ok","n":2,"total_us":7,"max_us":3}
+{"k":"sum","client":"io-sock","server":"io-usb-otg","type":"msg","result":"ENOENT","n":9,"total_us":21,"max_us":5}
+{"k":"sum","client":"io-sock","server":"io-usb-otg","type":"open","result":"EACCES","n":2,"total_us":10,"max_us":7}
+{"k":"sum","client":"io-sock","server":"procnto-smp-instr","type":"open","result":"ENOENT","n":2,"total_us":5,"max_us":3}

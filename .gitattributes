@@ -1,0 +1,17 @@
+# The tests compare output byte for byte and run shell scripts: keep Unix line endings on every machine.
+*.c         text eol=lf
+*.h         text eol=lf
+*.sh        text eol=lf
+*.py        text eol=lf
+*.expected  text eol=lf
+Makefile    text eol=lf
+*.kev       binary
+
+# The fleet server and page. The example batches are read line by line by tests on both sides.
+*.go        text eol=lf
+*.mod       text eol=lf
+*.sum       text eol=lf
+*.ndjson    text eol=lf
+*.ts        text eol=lf
+*.svelte    text eol=lf
+*.json      text eol=lf

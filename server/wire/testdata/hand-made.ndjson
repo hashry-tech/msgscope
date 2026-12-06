@@ -1,0 +1,7 @@
+{"k":"hello","v":1,"device":"car-2","run":"6751a3f2-00000a1c","seq":12,"from_us":8107359560,"to_us":8117359560,"release":"8.0.0","machine":"x86pc","lost":0,"partial":1,"dropped_batches":0,"calls_in_other":0,"calls_left_out":0,"tail":false}
+{"k":"sum","client":"demo_client","server":"demo_server","type":"0x200","result":"ok","n":5,"total_us":254763,"max_us":51190}
+{"k":"sum","client":"demo_client","server":"pipe","type":"write","result":"ok","n":5,"total_us":355,"max_us":149}
+{"k":"sum","client":"sh","server":"procnto-smp-instr","type":"open","result":"ENOENT","n":36,"total_us":90,"max_us":9}
+{"k":"open","client":"demo_client","ctid":1,"server":"demo_server","age_us":2400000,"received":true}
+{"k":"call","t":"02:10:16.359","end_us":8107359560,"client":{"pid":6828056,"tid":1,"name":"demo_client"},"server":{"pid":6803478,"tid":1,"name":"demo_server"},"wait_us":0,"service_us":51864,"total_us":51865,"result":"reply","type":null,"type_id":512,"ok":true,"status":0,"errno":null,"error":null,"show_type":"0x200","show_result":"ok"}
+{"k":"call","t":"02:10:17.402","end_us":8108402000,"client":{"pid":6828056,"tid":1,"name":"demo_client"},"server":{"pid":6803478,"tid":null,"name":"demo_server"},"wait_us":null,"service_us":null,"total_us":100900,"result":"unblocked","type":null,"type_id":512,"ok":false,"status":null,"errno":260,"error":"ETIMEDOUT","show_type":"0x200","show_result":"ETIMEDOUT"}
