@@ -68,7 +68,11 @@ CREATE TABLE IF NOT EXISTS sums (
 CREATE INDEX IF NOT EXISTS sums_device_t ON sums (device_id, t);
 CREATE INDEX IF NOT EXISTS sums_t ON sums (t);
 
--- A call sent in full: slow, or no reply. NULL where the device did not know.
+-- A call sent in full: slow, or no reply, or made inside such a call. NULL where the device did not know.
+-- The last six columns tie calls into trees. A call's id counts inside one run of msgscope, so
+-- a tree is the rows with the same device, run and root_id. An older msgscope sends none of
+-- them, and its rows keep NULL there. A data file made before them gets the columns, and the
+-- two indexes for them, in addChainColumns().
 CREATE TABLE IF NOT EXISTS calls (
 	device_id  INTEGER NOT NULL,
 	t          INTEGER NOT NULL,  -- when the call ended
@@ -80,7 +84,13 @@ CREATE TABLE IF NOT EXISTS calls (
 	result     TEXT NOT NULL,
 	wait_us    INTEGER,
 	service_us INTEGER,
-	total_us   INTEGER NOT NULL
+	total_us   INTEGER NOT NULL,
+	run        TEXT,              -- the run the ids belong to
+	call_id    INTEGER,           -- the call's id in its run
+	parent_id  INTEGER,           -- the call it was made inside; NULL for a top call
+	root_id    INTEGER,           -- the top call of its tree
+	guess      INTEGER,           -- 1: the link to its parent is a guess
+	handed     INTEGER            -- 1: another thread answered than the one that received
 );
 CREATE INDEX IF NOT EXISTS calls_device_t ON calls (device_id, t);
 CREATE INDEX IF NOT EXISTS calls_t ON calls (t);
@@ -92,7 +102,11 @@ CREATE TABLE IF NOT EXISTS open_now (
 	ctid      INTEGER NOT NULL,
 	server    TEXT NOT NULL,
 	age_us    INTEGER NOT NULL,
-	received  INTEGER NOT NULL
+	received  INTEGER NOT NULL,
+	stid      INTEGER,            -- the server thread that has the message
+	call_id   INTEGER,
+	parent_id INTEGER,
+	deadlock  INTEGER             -- the number of the deadlock the call is in; 0 or NULL for none
 );
 CREATE INDEX IF NOT EXISTS open_now_device ON open_now (device_id);
 
@@ -205,6 +219,10 @@ func OpenStore(path string) (*Store, error) {
 		return nil, fmt.Errorf("cannot open the data file %s: %w", path, err)
 	}
 	if err := addRunsFirstSeen(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("cannot bring the data file %s up to date: %w", path, err)
+	}
+	if err := addChainColumns(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("cannot bring the data file %s up to date: %w", path, err)
 	}
@@ -352,6 +370,40 @@ func addRunsFirstSeen(db *sql.DB) error {
 	return err
 }
 
+// A data file made before call chains gets their columns: six in calls, four
+// in open_now. They are only added, each allowed to be empty, so the rows that
+// are there stay as they are and show as single calls. An older server opens
+// the file afterwards and ignores them. The two indexes are for reading trees:
+// "is this call's top call stored?" and "the rows of this tree".
+func addChainColumns(db *sql.DB) error {
+	for _, c := range []struct{ table, column, kind string }{
+		{"calls", "run", "TEXT"}, {"calls", "call_id", "INTEGER"}, {"calls", "parent_id", "INTEGER"},
+		{"calls", "root_id", "INTEGER"}, {"calls", "guess", "INTEGER"}, {"calls", "handed", "INTEGER"},
+		{"open_now", "stid", "INTEGER"}, {"open_now", "call_id", "INTEGER"}, {"open_now", "parent_id", "INTEGER"},
+		{"open_now", "deadlock", "INTEGER"},
+	} {
+		var has int
+		if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name = ?`, c.table, c.column).Scan(&has); err != nil {
+			return err
+		}
+		if has > 0 {
+			continue
+		}
+		if _, err := db.Exec(`ALTER TABLE ` + c.table + ` ADD COLUMN ` + c.column + ` ` + c.kind); err != nil {
+			return err
+		}
+	}
+	for _, q := range []string{
+		`CREATE INDEX IF NOT EXISTS calls_run_id ON calls (device_id, run, call_id)`,
+		`CREATE INDEX IF NOT EXISTS calls_run_root ON calls (device_id, run, root_id)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Close stops the checkpoints and closes the file. SQLite empties the log into
 // the data file as the last connection closes. A second Close does nothing.
 func (s *Store) Close() error {
@@ -443,10 +495,19 @@ func (s *Store) Ingest(b *wire.Batch, nowMs int64) (repeat bool, err error) {
 			continue
 		}
 		c := callRow(h, &b.Calls[i], nowMs) // the same row the live stream sends
+		// Where the call stands in its chain, as the device said. An id means something only
+		// inside its run, so the run is stored with it. An older msgscope sends none of this.
+		w := &b.Calls[i]
+		var run any
+		if w.ID != nil {
+			run = h.Run
+		}
 		if _, err = tx.Exec(`
-			INSERT INTO calls (device_id, t, client, ctid, server, stid, type, result, wait_us, service_us, total_us)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			device, c.TMs, c.Client, c.Ctid, c.Server, c.Stid, c.Type, c.Result, c.WaitUs, c.ServiceUs, c.TotalUs); err != nil {
+			INSERT INTO calls (device_id, t, client, ctid, server, stid, type, result, wait_us, service_us, total_us,
+				run, call_id, parent_id, root_id, guess, handed)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			device, c.TMs, c.Client, c.Ctid, c.Server, c.Stid, c.Type, c.Result, c.WaitUs, c.ServiceUs, c.TotalUs,
+			run, w.ID, w.Parent, w.Root, w.Guess, w.Handed); err != nil {
 			return false, err
 		}
 	}
@@ -454,8 +515,9 @@ func (s *Store) Ingest(b *wire.Batch, nowMs int64) (repeat bool, err error) {
 		return false, err
 	}
 	for _, o := range b.Opens {
-		if _, err = tx.Exec(`INSERT INTO open_now (device_id, client, ctid, server, age_us, received) VALUES (?, ?, ?, ?, ?, ?)`,
-			device, o.Client, o.Ctid, o.Server, o.AgeUs, o.Received); err != nil {
+		if _, err = tx.Exec(`INSERT INTO open_now (device_id, client, ctid, server, age_us, received, stid, call_id, parent_id, deadlock)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			device, o.Client, o.Ctid, o.Server, o.AgeUs, o.Received, o.Stid, o.ID, o.Parent, o.Deadlock); err != nil {
 			return false, err
 		}
 	}

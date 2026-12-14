@@ -36,6 +36,11 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/api/fleet/pairs", getOnly(a.handleFleetPairs))
 	mux.HandleFunc("/api/live", getOnly(a.handleLive))
 	mux.HandleFunc("/api/", a.handleNoAPI)
+	if a.cfg.NoMCP { // --no-mcp: the address answers like any other that is not there
+		mux.HandleFunc("/mcp", a.handleNoMCP)
+	} else {
+		mux.HandleFunc("/mcp", a.handleMCP)
+	}
 	mux.HandleFunc("/", a.handleWeb)
 	return mux
 }

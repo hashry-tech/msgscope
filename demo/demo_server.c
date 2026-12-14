@@ -1,7 +1,7 @@
 /*
  * demo_server: a small QNX message-passing server to watch with msgscope.
  *
- *   demo_server [--busy-ms N] [--work-ms N] [--no-reply]
+ *   demo_server [--busy-ms N] [--work-ms N] [--no-reply] [--call-back]
  *
  *   --busy-ms N   wait N ms before each MsgReceive(). The client is
  *                 send-blocked for that long: this is its wait time.
@@ -9,6 +9,10 @@
  *                 is reply-blocked for that long: this is the service time.
  *   --no-reply    never reply. A client stays blocked until it gives up;
  *                 then the kernel tells us and we end its call with an error.
+ *   --call-back   before each reply, send a message to demo_relay and wait
+ *                 for its answer. When the call came through demo_relay, its
+ *                 one thread is waiting for this very reply and cannot
+ *                 receive: a deadlock, on purpose. `slay demo_server` ends it.
  */
 #include <errno.h>
 #include <stdio.h>
@@ -45,14 +49,15 @@ static long arg_ms(int argc, char **argv, int *i)
 int main(int argc, char **argv)
 {
     long busy_ms = 0, work_ms = 0;
-    int  no_reply = 0;
+    int  no_reply = 0, call_back = 0, relay = -1;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--busy-ms") == 0)       busy_ms = arg_ms(argc, argv, &i);
         else if (strcmp(argv[i], "--work-ms") == 0)  work_ms = arg_ms(argc, argv, &i);
         else if (strcmp(argv[i], "--no-reply") == 0) no_reply = 1;
+        else if (strcmp(argv[i], "--call-back") == 0) call_back = 1;
         else {
-            fprintf(stderr, "usage: demo_server [--busy-ms N] [--work-ms N] [--no-reply]\n");
+            fprintf(stderr, "usage: demo_server [--busy-ms N] [--work-ms N] [--no-reply] [--call-back]\n");
             return 2;
         }
     }
@@ -62,8 +67,15 @@ int main(int argc, char **argv)
         perror("demo_server: name_attach");
         return 1;
     }
-    printf("demo_server: ready as \"%s\" (busy %ld ms, work %ld ms%s)\n",
-           DEMO_NAME, busy_ms, work_ms, no_reply ? ", no reply" : "");
+    if (call_back) {
+        /* Our name is up, so demo_relay can find us while we look for it. No
+         * message goes between the two here: name_open() asks the process manager. */
+        printf("demo_server: waiting for demo_relay\n");
+        fflush(stdout);
+        while ((relay = name_open(DEMO_RELAY_NAME, 0)) == -1) sleep_ms(100);
+    }
+    printf("demo_server: ready as \"%s\" (busy %ld ms, work %ld ms%s%s)\n",
+           DEMO_NAME, busy_ms, work_ms, no_reply ? ", no reply" : "", call_back ? ", calls demo_relay back" : "");
     fflush(stdout);
 
     for (;;) {
@@ -106,6 +118,16 @@ int main(int argc, char **argv)
             continue;                           /* answered only on an unblock pulse */
 
         sleep_ms(work_ms);
+        if (call_back) {
+            /* We hold a message and now wait on demo_relay. If it is the one
+             * that sent it, this never returns by itself. */
+            struct demo_msg   ask = { .type = DEMO_MSG_TYPE, .subtype = 0, .seq = buf.msg.seq };
+            struct demo_reply got = { 0 };
+            if (MsgSend(relay, &ask, sizeof(ask), &got, sizeof(got)) == -1) {
+                MsgError(rcvid, errno);
+                continue;
+            }
+        }
         struct demo_reply rep = { .seq = buf.msg.seq };
         MsgReply(rcvid, EOK, &rep, sizeof(rep));
     }

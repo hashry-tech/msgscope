@@ -18,6 +18,8 @@ export type DeviceRow = {
 	worst_type: string | null;
 	blocked_now: number;
 	oldest_blocked_us: number | null;
+	/** How many of the blocked calls are in a deadlock: they can never end by themselves. An older server does not say. */
+	deadlocked?: number;
 	lost: number;
 	partial: number;
 	dropped_batches: number;
@@ -42,9 +44,19 @@ export type OpenRow = {
 	server: string;
 	age_us: number;
 	received: boolean;
+	/** The server thread that has the message. null: none has. An older server does not say. */
+	stid?: number | null;
+	/** The number of the deadlock the call is in, from 1. 0: none. */
+	deadlock?: number;
 };
 
-/** One call in full. null where the device did not know. */
+/**
+ * One call in full. null where the device did not know.
+ *
+ * The device page gets its calls as trees: a top call (depth 0), then the calls made inside it.
+ * The last five fields say where a row stands. An older server sends none of them, and a line of
+ * the live tail has no tree: such rows are top calls.
+ */
 export type CallRow = {
 	t_ms: number;
 	client: string;
@@ -56,6 +68,16 @@ export type CallRow = {
 	wait_us: number | null;
 	service_us: number | null;
 	total_us: number;
+	/** The stored row's number. 0 for a line of the live tail. */
+	id?: number;
+	/** 0 for a top call, 1 for a call made inside it, and so on. */
+	depth?: number;
+	/** The device is not sure this call was made inside the one above it. */
+	guess?: boolean;
+	/** total_us less the calls directly inside it. */
+	own_us?: number;
+	/** own_us as a part of the top call's total_us, from 0. null: the call has no tree. */
+	share?: number | null;
 };
 
 /** One client, server and type across all devices. */

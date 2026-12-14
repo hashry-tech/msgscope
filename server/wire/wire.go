@@ -70,12 +70,21 @@ type Sum struct {
 }
 
 // Open is a call that is blocked right now.
+//
+// The last five keys say where the call stands in its chain and whether it
+// is in a deadlock. They are nil when the device did not send them: an older
+// msgscope does not.
 type Open struct {
 	Client   string `json:"client"`
 	Ctid     int64  `json:"ctid"`
 	Server   string `json:"server"`
 	AgeUs    int64  `json:"age_us"`
 	Received bool   `json:"received"`
+	ID       *int64 `json:"id"`       // the call's number in its run, from 1
+	Parent   *int64 `json:"parent"`   // the call it was made inside; nil also for a top call
+	Root     *int64 `json:"root"`     // the top call of its chain
+	Stid     *int64 `json:"stid"`     // the server thread that has the message; nil when none has
+	Deadlock *int64 `json:"deadlock"` // the number of the deadlock it is in, from 1; 0 for none
 }
 
 // Side is the client or the server of a call. Tid and Name are nil when the
@@ -103,6 +112,11 @@ type Call struct {
 	Status     *int64  `json:"status"`
 	Errno      *int64  `json:"errno"`
 	Error      *string `json:"error"`
+	ID         *int64  `json:"id"`     // the call's number in its run, from 1. nil: an older msgscope
+	Parent     *int64  `json:"parent"` // the call it was made inside; nil also for a top call
+	Root       *int64  `json:"root"`   // the top call of its chain; its own id for a top call
+	Guess      *bool   `json:"guess"`  // the device is not sure of the parent
+	Handed     *bool   `json:"handed"` // another thread answered it: the calls inside it are guesses
 	ShowType   string  `json:"show_type"`
 	ShowResult string  `json:"show_result"`
 }
@@ -113,6 +127,16 @@ type Batch struct {
 	Sums  []Sum
 	Opens []Open
 	Calls []Call
+}
+
+// negative says whether one of the numbers is there and below 0.
+func negative(numbers ...*int64) bool {
+	for _, n := range numbers {
+		if n != nil && *n < 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func bad(format string, args ...any) error {
@@ -187,11 +211,17 @@ func Parse(r io.Reader) (*Batch, error) {
 			if err := json.Unmarshal(line, &o); err != nil {
 				return nil, bad("line %d, an open row: %v", n, err)
 			}
+			if negative(o.ID, o.Parent, o.Root, o.Stid, o.Deadlock) {
+				return nil, bad("line %d, an open row with a negative id", n)
+			}
 			b.Opens = append(b.Opens, o)
 		case "call":
 			var c Call
 			if err := json.Unmarshal(line, &c); err != nil {
 				return nil, bad("line %d, a call line: %v", n, err)
+			}
+			if negative(c.ID, c.Parent, c.Root) {
+				return nil, bad("line %d, a call line with a negative id", n)
 			}
 			b.Calls = append(b.Calls, c)
 		}

@@ -1,12 +1,13 @@
-/* Shared by demo_server and demo_client. */
+/* Shared by demo_server, demo_relay and demo_client. */
 #ifndef MSGSCOPE_DEMO_H
 #define MSGSCOPE_DEMO_H
 
 #include <stdint.h>
 #include <sys/iomsg.h>
 
-#define DEMO_NAME     "msgscope_demo"
-#define DEMO_MSG_TYPE (_IO_MAX + 1)   /* above the system message types */
+#define DEMO_NAME        "msgscope_demo"     /* demo_server */
+#define DEMO_RELAY_NAME  "msgscope_relay"    /* demo_relay */
+#define DEMO_MSG_TYPE    (_IO_MAX + 1)   /* above the system message types */
 
 struct demo_msg {
     uint16_t type;      /* DEMO_MSG_TYPE */

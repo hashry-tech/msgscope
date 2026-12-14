@@ -6,7 +6,25 @@
 	import { ApiError, devicePath, getJSON, listen } from '#lib/api.ts';
 	import type { DeviceAnswer } from '#lib/api.ts';
 	import Tail from '#lib/Tail.svelte';
-	import { SLOW_US, age, ago, clock, count, dur, isFailed, rate, share, stuck, who } from '#lib/format.ts';
+	import {
+		SLOW_US,
+		age,
+		ago,
+		clock,
+		count,
+		deadlockText,
+		deadlocks,
+		dur,
+		firstTrees,
+		isFailed,
+		rate,
+		share,
+		sharePct,
+		slowestParts,
+		stuck,
+		topCalls,
+		who
+	} from '#lib/format.ts';
 
 	const SPANS = [5, 15, 60]; // minutes to look back
 	const FIRST = 12; // rows of each long table shown before "Show all"
@@ -21,6 +39,12 @@
 	let allPairs = $state(false);
 	let allCalls = $state(false);
 	let tail = $state<ReturnType<typeof Tail> | null>(null);
+
+	// The calls come as trees: a top call, then the calls made inside it. A tree is shown whole.
+	const shownCalls = $derived(data ? (allCalls ? data.calls : firstTrees(data.calls, FIRST)) : []);
+	const slowest = $derived(slowestParts(shownCalls));
+	const GUESS =
+		'msgscope is not sure this call was made inside the one above: the server thread held more than one message, or the server passes messages between its threads.';
 
 	let asked = 0; // only the newest answer is shown
 	let shown = ''; // the device the data on screen belongs to
@@ -135,6 +159,20 @@
 	{:else if data.open.length === 0}
 		<p class="empty">No call was blocked at the end of the last batch.</p>
 	{:else}
+		{#each deadlocks(data.open) as group (group[0].deadlock)}
+			<section class="alarm" aria-label="Deadlock">
+				<b>{deadlockText(group.length)}</b>
+				<ul>
+					{#each group as o, i (i)}
+						<li>
+							{who(o.client, o.ctid)} → {who(o.server, o.received ? o.stid : null)},
+							{o.received ? 'the server has the message' : `not taken: every thread of ${o.server} is stuck`}
+						</li>
+					{/each}
+				</ul>
+				Only a timeout, a signal or the end of a program can end this.
+			</section>
+		{/each}
 		<div class="scroll">
 			<table aria-labelledby="blocked">
 				<thead>
@@ -152,7 +190,10 @@
 							<td class="m">{who(o.client, o.ctid)}</td>
 							<td class="m">{o.server}</td>
 							<td class={['n', { bad: o.age_us >= SLOW_US }]}>{age(o.age_us)}</td>
-							<td>{o.received ? 'the server has the message' : 'the server has not taken the message yet'}</td>
+							<td>
+								{o.received ? 'the server has the message' : 'the server has not taken the message yet'}
+								{#if o.deadlock}<span class="pill">deadlock</span>{/if}
+							</td>
 						</tr>
 					{/each}
 				</tbody>
@@ -209,6 +250,7 @@
 	{/if}
 
 	<h2 id="calls">Calls sent in full: slow, or no reply</h2>
+	<!-- A slow call comes with the calls its server made while it held the message: "↳". -->
 	{#if data.calls.length === 0}
 		<p class="empty">This device has sent no slow call and no call without a reply.</p>
 	{:else}
@@ -223,29 +265,41 @@
 						<th scope="col" class="n">Wait</th>
 						<th scope="col" class="n">Service</th>
 						<th scope="col" class="n">Total</th>
+						<th scope="col" class="n" title="The time the call's server spent itself, not waiting on calls it made, as a share of the top call's time">Share</th>
 						<th scope="col">Result</th>
 					</tr>
 				</thead>
 				<tbody>
-					{#each allCalls ? data.calls : data.calls.slice(0, FIRST) as c, i (i)}
+					<!-- By place: a row's number is 0 from an older server. -->
+					{#each shownCalls as c, i (i)}
+						{@const depth = c.depth ?? 0}
 						<tr>
-							<td class="m">{clock(c.t_ms)}</td>
-							<td class="m">{who(c.client, c.ctid)}</td>
-							<td class="m">{who(c.server, c.stid)}</td>
+							<td class="m">{depth === 0 ? clock(c.t_ms) : ''}</td>
+							{#if depth === 0}
+								<td class="m">{who(c.client, c.ctid)}</td>
+							{:else}
+								<!-- A call made inside the one above it: further in per level. -->
+								<td class="m in" style:padding-left="{8 + 16 * (depth - 1)}px">
+									↳ {#if c.guess}<span class="q" title={GUESS}>?</span><span class="sr">not sure:</span>{/if}
+									<span class="who">{who(c.client, c.ctid)}</span>
+								</td>
+							{/if}
+							<td class="m">{#if slowest[i]}<b>{who(c.server, c.stid)}</b>{:else}{who(c.server, c.stid)}{/if}</td>
 							<td class="m">{c.type}</td>
 							<td class="n">{dur(c.wait_us)}</td>
 							<td class="n">{dur(c.service_us)}</td>
 							<td class={['n', { bad: c.total_us >= SLOW_US }]}>{dur(c.total_us)}</td>
+							<td class="n">{#if slowest[i]}<b>{sharePct(c.share)}</b>{:else}{sharePct(c.share)}{/if}</td>
 							<td class={['m', { bad: isFailed(c.result) }]}>{c.result}</td>
 						</tr>
 					{/each}
 				</tbody>
 			</table>
 		</div>
-		{#if data.calls.length > FIRST}
+		{#if topCalls(data.calls) > FIRST}
 			<p class="more">
 				<button type="button" onclick={() => (allCalls = !allCalls)}>
-					{allCalls ? `Show the ${FIRST} newest` : `Show all ${count(data.calls.length)} calls`}
+					{allCalls ? `Show the ${FIRST} newest` : `Show all ${count(topCalls(data.calls))} calls`}
 				</button>
 			</p>
 		{/if}

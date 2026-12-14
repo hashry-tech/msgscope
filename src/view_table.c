@@ -24,6 +24,21 @@ void view_table_draw(FILE *out, const struct view_table *v, int max_rows, int an
     else                 fprintf(out, "msgscope  waiting for the trace  ");
     fprintf(out, "pairs %s  calls %s  lost %s  partial %s  %s\n", pairs, calls, lost, partial, clock);
 
+    /* While a deadlock is on: one line that names its calls, and for how long nothing has moved. */
+    if (v->deadlock != NULL) {
+        struct dl_event ev[VIEW_TABLE_ALARMS];
+        size_t on = deadlock_current(v->deadlock, ev, VIEW_TABLE_ALARMS, tracker_now(v->tracker));
+        for (size_t i = 0; i < on && i < VIEW_TABLE_ALARMS; i++) {
+            char path[400], line[480];
+            unsigned long long tenths = (ev[i].lasted_ns + 50000000ULL) / 100000000ULL;
+            view_alarm_path(path, sizeof(path), &ev[i], v->names);
+            int len = snprintf(line, sizeof(line), "DEADLOCK  %s  (%llu.%llus)", path, tenths / 10, tenths % 10);
+            if (len >= (int)sizeof(line)) len = (int)sizeof(line) - 1;
+            if (v->width > 0 && len > v->width) len = v->width;         /* a narrow screen: cut, never wrapped */
+            fprintf(out, "%.*s\n", len, line);
+        }
+    }
+
     fprintf(out, "%-19s  %-19s  %8s  %8s  %8s  %9s  %s\n",
             "CLIENT", "SERVER", "CALLS", "AVG", "MAX", "UNBLOCKED", "BLOCKED NOW");
 

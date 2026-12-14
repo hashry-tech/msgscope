@@ -1,9 +1,11 @@
 /*
  * demo_client: calls demo_server over QNX message passing.
  *
- *   demo_client [--every-ms N] [--count N] [--timeout-ms N]
+ *   demo_client [--to server|relay] [--every-ms N] [--count N] [--timeout-ms N]
  *
- *   --every-ms N    wait N ms between calls (default 500)
+ *   --to relay      call demo_relay instead, which calls demo_server before it
+ *                   answers: a chain of two calls
+ *   --every-ms N   wait N ms between calls (default 500)
  *   --count N       stop after N calls (default 0: run until stopped)
  *   --timeout-ms N  give up on a call after N ms, with TimerTimeout()
  *
@@ -48,20 +50,29 @@ static long arg_num(int argc, char **argv, int *i)
 int main(int argc, char **argv)
 {
     long every_ms = 500, count = 0, timeout_ms = 0;
+    const char *to = DEMO_NAME, *to_program = "demo_server";
+    int bad = 0;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--every-ms") == 0)        every_ms = arg_num(argc, argv, &i);
         else if (strcmp(argv[i], "--count") == 0)      count = arg_num(argc, argv, &i);
         else if (strcmp(argv[i], "--timeout-ms") == 0) timeout_ms = arg_num(argc, argv, &i);
-        else {
-            fprintf(stderr, "usage: demo_client [--every-ms N] [--count N] [--timeout-ms N]\n");
+        else if (strcmp(argv[i], "--to") == 0 && i + 1 < argc) {
+            i++;
+            if (strcmp(argv[i], "server") == 0)     { to = DEMO_NAME; to_program = "demo_server"; }
+            else if (strcmp(argv[i], "relay") == 0) { to = DEMO_RELAY_NAME; to_program = "demo_relay"; }
+            else bad = 1;
+        }
+        else bad = 1;
+        if (bad) {
+            fprintf(stderr, "usage: demo_client [--to server|relay] [--every-ms N] [--count N] [--timeout-ms N]\n");
             return 2;
         }
     }
 
-    int coid = name_open(DEMO_NAME, 0);
+    int coid = name_open(to, 0);
     if (coid == -1) {
-        perror("demo_client: name_open (is demo_server running?)");
+        fprintf(stderr, "demo_client: name_open (is %s running?): %s\n", to_program, strerror(errno));
         return 1;
     }
 

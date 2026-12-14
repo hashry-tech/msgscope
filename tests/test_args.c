@@ -98,6 +98,42 @@ static void test_args_table_needs_a_terminal(void)
     CHECK_EQ(args_check_output(&a, 0, err, sizeof(err)), 0);  /* the lines view is made for pipes */
 }
 
+/* ---------------------------------------------------------------- the chains view */
+
+static void test_args_chains(void)
+{
+    struct ms_args a;
+    char err[160];
+    CHECK_EQ(PARSE(&a, err, "--chains"), 0);
+    CHECK_EQ(a.view, VIEW_CHAINS);
+    CHECK_EQ(args_check_output(&a, 0, err, sizeof(err)), 0);  /* it prints lines: fine in a pipe */
+
+    CHECK_EQ(PARSE(&a, err, "--chains", "--name", "demo_", "--min-us", "1500", "--read", "trace.kev", "--no-types"), 0);
+    CHECK_EQ(a.view, VIEW_CHAINS);                /* the filters and --no-types work with it */
+    CHECK_STR(a.name, "demo_");
+    CHECK_EQ(a.min_us, 1500);
+    CHECK_EQ(a.no_types, 1);
+
+    CHECK_EQ(PARSE(&a, err, "--chains", "--push", "http://fleet:8080"), 0);   /* and so does sending */
+    CHECK_EQ(a.view, VIEW_CHAINS);
+
+    char *none[] = { "msgscope", NULL };
+    CHECK_EQ(args_parse(1, none, &a, err, sizeof(err)), 0);
+    CHECK_EQ(a.view, VIEW_LINES);                 /* without the flag: what msgscope printed before */
+}
+
+static void test_args_chains_with_table_is_refused(void)   /* one view at a time */
+{
+    struct ms_args a;
+    char err[160];
+    CHECK_EQ(PARSE(&a, err, "--chains", "--table"), -1);
+    CHECK(strstr(err, "--chains") != NULL && strstr(err, "--table") != NULL);
+    CHECK_EQ(PARSE(&a, err, "--json", "--chains"), -1);
+    CHECK(strstr(err, "--chains") != NULL && strstr(err, "--json") != NULL);
+    CHECK_EQ(PARSE(&a, err, "--chains", "--quiet"), -1);      /* a view that prints nothing */
+    CHECK(strstr(err, "--chains") != NULL && strstr(err, "--quiet") != NULL);
+}
+
 /* ---------------------------------------------------------------- the push flags */
 
 static void test_args_push_flags(void)
@@ -165,7 +201,7 @@ static void test_args_https_is_refused(void)     /* edge case: --push https://..
 static void test_args_usage_names_every_flag(void)
 {
     const char *u = args_usage();
-    static const char *const flags[] = { "--table", "--json", "--pid", "--name", "--min-us", "--read", "--no-types", "--help",
+    static const char *const flags[] = { "--table", "--json", "--chains", "--pid", "--name", "--min-us", "--read", "--no-types", "--help",
                                          "--push", "--device", "--push-every", "--push-slow-ms", "--quiet" };
     for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) CHECK(strstr(u, flags[i]) != NULL);
     CHECK(strstr(u, "root") != NULL);
@@ -177,6 +213,8 @@ int main(void)
     RUN(test_args_every_flag);
     RUN(test_args_bad_flags);
     RUN(test_args_table_needs_a_terminal);
+    RUN(test_args_chains);
+    RUN(test_args_chains_with_table_is_refused);
     RUN(test_args_push_flags);
     RUN(test_args_push_bad_values);
     RUN(test_args_https_is_refused);

@@ -83,6 +83,9 @@ Windows browser    ──► localhost:8080     ──►        (the same progr
 - So the server runs inside the WSL distro, not on Windows. From the target,
   Windows itself is behind a firewall.
 
+The address for AI assistants, `/mcp`, is on the same port.
+[ask-the-trace.md](ask-the-trace.md) has how to use it.
+
 ## 4. A fleet with no QNX target
 
 A recorded trace can act as a device, so one machine can play a whole fleet:
@@ -145,3 +148,12 @@ the folder on D: is only needed again for a module that is new.
 Not done: a restart of WSL (`wsl --shutdown`), which may bring the distro's
 network back. It would also stop Docker Desktop's part of WSL and the QEMU
 target.
+
+**Inside the distro, `127.0.0.1` did not reach a server that listens on
+every address.** Seen on 2026-12-07. The server was started inside the distro
+with no `--listen`, so on `:8080`. From the same distro,
+`curl http://127.0.0.1:8080` was refused, while `http://localhost:8080` and
+`http://[::1]:8080` answered. Started with `--listen 127.0.0.1:8080`, the
+server answered on `127.0.0.1`. The cause was not looked for. `--push` takes
+an address and not a name, so a replayed device on this PC needs the server
+started that way, or its `--push` pointed at another address of the distro.

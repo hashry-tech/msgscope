@@ -1,0 +1,9 @@
+TIME          CLIENT               SERVER               TYPE               WAIT   SERVICE     TOTAL  RESULT
+DEADLOCK  3 calls can never end by themselves (blocked for 1.5s)
+          demo_client/1 > demo_relay/1  received
+          demo_relay/1 > demo_server/1  received
+          demo_server/1 > demo_relay    not received: every thread of demo_relay is stuck
+          Only a timeout, a signal or the end of a program can end this.
+14:01:45.500  demo_relay/1         demo_server/1        0x200              20us         -  4999.3ms  ESRCH
+14:01:45.500  demo_client/1        demo_relay/1         0x200              20us  5000.5ms  5000.5ms  ESRCH
+DEADLOCK over after 5.1s

@@ -7,11 +7,16 @@
  *
  *   tracelogger -> pipe -> source -> decoder -> tracker -> filter -> view
  *
+ * With --chains the finished calls first go through chain.c, which hands
+ * back whole trees. In every view, the open calls are looked at four times a
+ * second of trace time for a deadlock (deadlock.c).
+ *
  * Exit codes: 0 fine (also after Ctrl+C), 1 it could not run, 2 bad flags.
  */
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -37,10 +42,20 @@ static struct names   *nm;
 static struct stats   *st;
 static struct filter   flt;
 static int             out_is_tty;
+static struct filter   own;                      /* hides only msgscope's own calls, whatever --pid and --name say */
+
+/* --chains: finished calls become trees here. NULL in the other views. */
+static struct chain   *ch;
+
+/* The deadlock alarm, in every view. */
+static struct deadlock *dl;
+static struct ms_open  *open_buf;                /* the open calls of one look */
+static size_t           open_cap;
+static uint64_t         looked_ns;               /* trace time of the last look */
+#define LOOK_EVERY_NS 250000000ULL               /* a look every quarter second of trace time */
 
 /* --push: what goes to the fleet server. NULL when msgscope sends nothing. */
 static struct batch   *bt;
-static struct filter   own;                      /* hides only msgscope's own calls: the server gets all the others */
 static int             tail_wanted;              /* the server has asked for a live tail, and its time is not up */
 static uint64_t        tail_looked_ns;           /* trace time when that was last looked at */
 
@@ -51,13 +66,67 @@ static void send_batch(uint64_t now)
 {
     struct push_counts pc;
     push_get_counts(&pc);
-    struct batch_src src = { tr, nm, source_info(), &own, pc.dropped };
+    struct batch_src src = { tr, nm, source_info(), &own, pc.dropped, dl };
     size_t len = 0;
     char  *text = batch_build(bt, now, &src, &len);
     /* A live trace must never wait for the network: a full queue drops a batch. A replayed
      * file has no trace to fall behind, so it waits for room, as long as the server takes
      * batches and nobody pressed Ctrl+C. */
     if (text != NULL) push_submit(text, len, batch_seq(bt), args.read_file != NULL);
+}
+
+/* ---------------------------------------------------------------- trees and deadlocks */
+
+/* --chains: a whole tree, or one call alone. Inside tracker_feed or a look: the lock is held. */
+static void on_tree(const struct chain_node *node, size_t n, enum chain_mark mark, void *user)
+{
+    (void)user;
+    const struct ms_call *top = &node[0].call;
+    /* What msgscope itself asked for is not shown, and nor is what was done inside those calls. */
+    if (!filter_pass_open(&own, top->cpid, top->spid, nm)) return;
+    /* --min-us is held against the top call. --pid and --name: one call of the tree is enough,
+     * so a slow call is shown with everything that was done inside it. */
+    if (top->t_end - top->t_send < flt.min_ns) return;
+    int wanted = 0;
+    for (size_t i = 0; i < n && !wanted; i++)
+        wanted = filter_pass_open(&flt, node[i].call.cpid, node[i].call.spid, nm);
+    if (!wanted) return;
+
+    for (size_t i = 0; i < n; i++) {
+        char cn[40], sn[40];
+        fmt_name(cn, sizeof(cn), nm, node[i].call.cpid);
+        fmt_name(sn, sizeof(sn), nm, node[i].call.spid);
+        stats_add(st, cn, sn, &node[i].call);
+    }
+    view_chains_tree(stdout, node, n, mark, nm, source_info());
+}
+
+/* A deadlock began or is over. It is shown whatever --pid and --name say: it
+ * is rare, and nobody wants to miss one for a filter. The table has its own
+ * line for it, for as long as it lasts. */
+static void on_deadlock(const struct dl_event *ev, void *user)   /* inside a look: the lock is held */
+{
+    (void)user;
+    if (args.quiet) return;
+    if (args.view == VIEW_LINES || args.view == VIEW_CHAINS) view_alarm_lines(stdout, ev, nm);
+    if (args.view == VIEW_JSON) view_alarm_json(stdout, ev, nm, source_info());
+}
+
+/* One look at trace time `now`: kept calls whose top call will not come go
+ * out, and the open calls are checked for a deadlock. The lock is held. */
+static void look(uint64_t now)
+{
+    if (ch != NULL) chain_sweep(ch, tr, now);
+
+    size_t n = tracker_open(tr, NULL, 0);
+    if (n > open_cap) {
+        size_t cap = n + 64;
+        struct ms_open *b = realloc(open_buf, cap * sizeof(*b));
+        if (b != NULL) { open_buf = b; open_cap = cap; }          /* no memory: this look sees what fits */
+    }
+    if (n > open_cap) n = open_cap;
+    if (n > 0) tracker_open(tr, open_buf, n);                     /* with a buffer it also works out the knots */
+    deadlock_check(dl, open_buf, n, now);
 }
 
 /* ---------------------------------------------------------------- events in, calls out */
@@ -68,6 +137,9 @@ static void on_call(const struct ms_call *c, void *user)        /* inside tracke
     /* The server gets every call but msgscope's own. --pid, --name and --min-us only narrow
      * what is printed here. */
     if (bt != NULL && filter_pass(&own, c, nm)) batch_add_call(bt, c, nm, source_info());
+
+    /* --chains: every call goes to its tree. on_tree filters and prints. */
+    if (ch != NULL) { chain_add(ch, c); return; }
 
     if (!filter_pass(&flt, c, nm)) return;
     char cn[40], sn[40];
@@ -89,6 +161,12 @@ static void on_event(const struct ms_event *ev, void *user)
     tick_lock();
     names_feed(nm, ev);
     tracker_feed(tr, ev);
+    /* The looks go by the trace's clock too, not by when the bytes came: a replayed file
+     * then gives its alarm at the same place every time. */
+    if (ev->t_ns < looked_ns || ev->t_ns - looked_ns >= LOOK_EVERY_NS) {
+        looked_ns = ev->t_ns;
+        look(ev->t_ns);
+    }
     /* An interval ends by the trace's clock, looked at with every event: a replayed file
      * then gives the same batches every time. */
     if (bt != NULL) {
@@ -145,19 +223,20 @@ static void on_batch(void *user)
 
 /* ---------------------------------------------------------------- the table */
 
-static int table_rows(void)
-{
-    struct winsize ws;
-    int rows = 24;
-    if (out_is_tty && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) rows = ws.ws_row;
-    return rows > 4 ? rows - 4 : 1;                              /* the top line, the header, "and N more", the cursor */
-}
-
 static void redraw(void *user)                                   /* the tick thread: the lock is held */
 {
     (void)user;
-    struct view_table v = { st, tr, nm, source_info(), &flt };
-    view_table_draw(stdout, &v, table_rows(), 1);
+    struct winsize ws;
+    int rows = 24, cols = 0;
+    if (out_is_tty && ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
+        if (ws.ws_row > 0) rows = ws.ws_row;
+        cols = ws.ws_col;
+    }
+    size_t alarms = deadlock_active(dl);                         /* each has a line of its own while it lasts */
+    if (alarms > VIEW_TABLE_ALARMS) alarms = VIEW_TABLE_ALARMS;
+    rows -= 4 + (int)alarms;                                     /* the top line, the header, "and N more", the cursor */
+    struct view_table v = { st, tr, nm, source_info(), &flt, dl, cols };
+    view_table_draw(stdout, &v, rows > 1 ? rows : 1, 1);
 }
 
 /* ---------------------------------------------------------------- start and stop */
@@ -209,7 +288,12 @@ int main(int argc, char **argv)
     nm = names_new();
     st = stats_new();
     tr = tracker_new(on_call, NULL);
-    if (nm == NULL || st == NULL || tr == NULL) { fprintf(stderr, "msgscope: out of memory\n"); return 1; }
+    dl = deadlock_new(on_deadlock, NULL);
+    if (args.view == VIEW_CHAINS) ch = chain_new(on_tree, NULL);
+    if (nm == NULL || st == NULL || tr == NULL || dl == NULL || (args.view == VIEW_CHAINS && ch == NULL)) {
+        fprintf(stderr, "msgscope: out of memory\n");
+        return 1;
+    }
 
     static char outbuf[1 << 16];
     setvbuf(stdout, outbuf, _IOFBF, sizeof(outbuf));
@@ -226,6 +310,8 @@ int main(int argc, char **argv)
     flt.pid = args.pid;
     flt.name = args.name;
     flt.min_ns = (uint64_t)args.min_us * 1000ULL;
+    own.self_pid = flt.self_pid;
+    own.child_pid = flt.child_pid;
     source_on_batch(on_batch, NULL);
 
     if (args.push_url != NULL) {
@@ -234,8 +320,6 @@ int main(int argc, char **argv)
         push_parse_url(args.push_url, &url, err, sizeof(err));   /* args_parse has checked it */
         push_device_name(args.device, device, sizeof(device));
         push_run_id(run, sizeof(run));
-        own.self_pid = flt.self_pid;
-        own.child_pid = flt.child_pid;
         bt = batch_new(device, run, (unsigned)args.push_every_s, (uint64_t)args.push_slow_ms * 1000000ULL);
         if (bt == NULL || push_start(&url) != 0) {
             fprintf(stderr, "msgscope: cannot start the sender for --push\n");
@@ -247,6 +331,7 @@ int main(int argc, char **argv)
 
     int live_table = args.view == VIEW_TABLE && args.read_file == NULL;
     if (args.view == VIEW_LINES && !args.quiet) { view_lines_header(stdout); }
+    if (args.view == VIEW_CHAINS) { view_chains_header(stdout); }
     if (live_table) {
         fputs("\x1b[?25l", stdout);                              /* hide the cursor while the table redraws */
         tick_start(redraw, NULL, 1000);
@@ -257,14 +342,18 @@ int main(int argc, char **argv)
     session = SESSION_STOPPING;
     tick_stop();
     tracker_flush(tr);                                           /* calls that have their reply and still wait for their result */
-    if (bt != NULL && source_info() != NULL) send_batch(tracker_now(tr));   /* the last interval, though it is not over */
+    if (ch != NULL) chain_flush(ch);                             /* calls kept for a top call that was still open at the end */
+    if (bt != NULL && source_info() != NULL) {
+        batch_end(bt);                                           /* calls that still waited for their top call */
+        send_batch(tracker_now(tr));                             /* the last interval, though it is not over */
+    }
     if (live_table) {
         tick_lock();
         redraw(NULL);                                            /* one last frame with everything in it */
         tick_unlock();
         fputs("\x1b[?25h", stdout);                              /* the cursor back */
     } else if (args.view == VIEW_TABLE) {                        /* a replay: the table once, plain */
-        struct view_table v = { st, tr, nm, source_info(), &flt };
+        struct view_table v = { st, tr, nm, source_info(), &flt, dl, 0 };
         view_table_draw(stdout, &v, 1000, 0);
     }
     fflush(stdout);
@@ -285,10 +374,14 @@ int main(int argc, char **argv)
     const struct ms_counts *c = tracker_counts(tr);
     say_types_failed();                                          /* if the live table kept it back */
     if (why != NULL) fprintf(stderr, "msgscope: %s\n", why);
-    if (source_error() == NULL || why == NULL || c->calls > 0)
-        fprintf(stderr, "msgscope: %llu calls shown, %llu partial, %llu lost events in %llu gaps\n",
+    if (source_error() == NULL || why == NULL || c->calls > 0) {
+        unsigned long long alarms = deadlock_alarms(dl);
+        fprintf(stderr, "msgscope: %llu calls shown, %llu partial, %llu lost events in %llu gaps",
                 (unsigned long long)stats_calls(st), (unsigned long long)c->partial,
                 (unsigned long long)c->lost, (unsigned long long)c->gaps);
+        if (alarms > 0) fprintf(stderr, ", %llu deadlock%s", alarms, alarms == 1 ? "" : "s");
+        fputc('\n', stderr);
+    }
     if (bt != NULL) {
         struct push_counts pc;
         push_get_counts(&pc);

@@ -9,15 +9,21 @@ import {
 	clock,
 	clockMs,
 	count,
+	deadlockText,
+	deadlocks,
 	dur,
+	firstTrees,
 	isFailed,
 	keepLast,
 	rate,
 	share,
+	sharePct,
+	slowestParts,
 	sortDevices,
 	stuck,
 	TAIL_HEAD,
 	tailLine,
+	topCalls,
 	totals,
 	warnings,
 	who
@@ -183,7 +189,7 @@ test('applyDevices puts many live events in at once', () => {
 });
 
 test('totals adds the fleet up', () => {
-	assert.deepEqual(totals([]), { devices: 0, online: 0, away: 0, callsPerS: 0, blocked: 0, stuck: 0 });
+	assert.deepEqual(totals([]), { devices: 0, online: 0, away: 0, callsPerS: 0, blocked: 0, stuck: 0, deadlocked: 0 });
 	assert.deepEqual(
 		totals([
 			device({ calls_per_s: 131, blocked_now: 1 }),
@@ -191,8 +197,12 @@ test('totals adds the fleet up', () => {
 			device({ state: 'late', calls_per_s: 2 }),
 			device({ state: 'offline', calls_per_s: 0 })
 		]),
-		{ devices: 4, online: 2, away: 2, callsPerS: 251.5, blocked: 1, stuck: 0 }
+		{ devices: 4, online: 2, away: 2, callsPerS: 251.5, blocked: 1, stuck: 0, deadlocked: 0 }
 	);
+	// devices with a deadlock are counted, however many of their calls are in it
+	const t = totals([device({ blocked_now: 3, deadlocked: 3 }), device({ blocked_now: 2, deadlocked: 2 }), device({ blocked_now: 1 })]);
+	assert.equal(t.deadlocked, 2);
+	assert.equal(t.stuck, 2);
 });
 
 const call = (over = {}) => ({
@@ -242,4 +252,73 @@ test('keepLast adds new lines at the end and drops the oldest over the limit', (
 	const old = [1, 2];
 	keepLast(old, [3], 2);
 	assert.deepEqual(old, [1, 2], 'the list given is left as it was');
+});
+
+// ---- chains and deadlocks
+
+test('stuck is true with a deadlock', () => {
+	// its calls may be young: a deadlock is reported after one second, and never ends by itself
+	assert.equal(stuck(device({ blocked_now: 2, oldest_blocked_us: 400_000, deadlocked: 2 })), true);
+	assert.equal(stuck(device({ blocked_now: 2, oldest_blocked_us: 400_000, deadlocked: 0 })), false);
+	assert.equal(stuck(device({ blocked_now: 2, oldest_blocked_us: 400_000 })), false); // an older server does not say
+});
+
+test('a deadlocked device sorts first', () => {
+	const rows = [
+		device({ name: 'many-blocked', blocked_now: 9 }),
+		device({ name: 'deadlock', blocked_now: 2, deadlocked: 2 }),
+		device({ name: 'gone', state: 'offline', deadlocked: 0 }),
+		device({ name: 'quiet' })
+	];
+	assert.deepEqual(sortDevices(rows).map((r) => r.name), ['deadlock', 'many-blocked', 'quiet', 'gone']); // as GET /api/devices does
+	const next = applyDevices(rows, [device({ name: 'quiet', blocked_now: 1, deadlocked: 1 })]); // a live event brings one
+	assert.deepEqual(next.map((r) => r.name).slice(0, 2), ['deadlock', 'quiet']);
+});
+
+test('sharePct', () => {
+	assert.equal(sharePct(0.181), '18%'); // whole percent, as the terminal's chains view
+	assert.equal(sharePct(0.819), '82%');
+	assert.equal(sharePct(0), '0%');
+	assert.equal(sharePct(1), '100%');
+	assert.equal(sharePct(3), '300%'); // a call inside ran on after its top call timed out
+	assert.equal(sharePct(null), ''); // a call with no tree has no share
+	assert.equal(sharePct(undefined), ''); // an older server
+});
+
+test('deadlockText', () => {
+	assert.equal(deadlockText(3), 'Deadlock: 3 calls can never end by themselves.');
+	assert.equal(deadlockText(1), 'Deadlock: 1 call can never end by itself.');
+});
+
+const tree = (rows) => rows.map(([depth, own_us, over = {}], i) => call({ id: i + 1, depth, own_us, share: null, ...over }));
+
+test('firstTrees cuts the list after whole trees, and topCalls counts them', () => {
+	const calls = tree([[0, 5], [1, 3], [2, 1], [0, 9], [0, 4], [1, 2]]);
+	assert.equal(topCalls(calls), 3);
+	assert.deepEqual(firstTrees(calls, 1).map((c) => c.id), [1, 2, 3]); // a tree is never shown in part
+	assert.deepEqual(firstTrees(calls, 2).map((c) => c.id), [1, 2, 3, 4]);
+	assert.equal(firstTrees(calls, 3).length, 6);
+	assert.equal(firstTrees(calls, 99).length, 6);
+	const old = [call(), call(), call()]; // an older server: no depth, every row is a top call
+	assert.equal(topCalls(old), 3);
+	assert.equal(firstTrees(old, 2).length, 2);
+});
+
+test('slowestParts marks where each tree spent the most time', () => {
+	const calls = tree([[0, 11], [1, 50], [0, 9], [0, 7], [1, 7], [1, 2]]);
+	// tree 1: the call inside. A single call: none. Tree 3: a tie goes to the first.
+	assert.deepEqual(slowestParts(calls), [false, true, false, true, false, false]);
+	assert.deepEqual(slowestParts([call(), call()]), [false, false]);
+});
+
+test('deadlocks groups the blocked calls that block each other', () => {
+	const open = [
+		{ client: 'a', ctid: 1, server: 'b', age_us: 5, received: true, stid: 1, deadlock: 1 },
+		{ client: 'b', ctid: 1, server: 'a', age_us: 4, received: false, stid: null, deadlock: 1 },
+		{ client: 'x', ctid: 1, server: 'y', age_us: 3, received: true, stid: 2, deadlock: 2 },
+		{ client: 'slow', ctid: 1, server: 'z', age_us: 9, received: true, stid: 1, deadlock: 0 },
+		{ client: 'old', ctid: 1, server: 'z', age_us: 9, received: true } // an older server
+	];
+	assert.deepEqual(deadlocks(open).map((g) => g.map((o) => o.client)), [['a', 'b'], ['x']]);
+	assert.deepEqual(deadlocks([]), []);
 });

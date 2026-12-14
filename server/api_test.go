@@ -88,7 +88,7 @@ func TestDevicesList(t *testing.T) {
 		t.Errorf("calls per second: %v, want %v", d.CallsPerS, 150.0/60)
 	}
 	// failed: an error name, or no reply. "ok", "reply" and "status" are not failures.
-	// Nor is ENOENT: a path search on QNX gets that answer all the time (O3).
+	// Nor is ENOENT: a path search on QNX gets that answer all the time.
 	if d.FailedShare == nil || *d.FailedShare != 15.0/150 {
 		t.Errorf("failed share: %v, want %v", d.FailedShare, 15.0/150)
 	}
@@ -356,7 +356,7 @@ func TestFleetPairs(t *testing.T) {
 		p.MaxUs != 3_001_200 || p.AvgUs != 4_200_000/50 {
 		t.Errorf("first row: %+v", p)
 	}
-	if p := a.Pairs[2]; p.Type != "open" || p.Devices != 1 || p.N != 7 || p.Failed != 0 { // ENOENT is not a failure (O3)
+	if p := a.Pairs[2]; p.Type != "open" || p.Devices != 1 || p.N != 7 || p.Failed != 0 { // ENOENT is not a failure
 		t.Errorf("last row: %+v", p)
 	}
 	clock.t = noon.Add(16 * time.Minute)

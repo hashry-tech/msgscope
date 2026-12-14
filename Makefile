@@ -49,13 +49,13 @@ build/%/msgscope: $(SRC) $(HDR)
 	@mkdir -p $(@D)
 	qcc -Vgcc_nto$* $(CFLAGS) -o $@ $(SRC) -lsocket
 
-build/%/demo_server: demo/demo_server.c demo/demo.h
-	@mkdir -p $(@D)
-	qcc -Vgcc_nto$* $(CFLAGS) -o $@ $<
-
-build/%/demo_client: demo/demo_client.c demo/demo.h
-	@mkdir -p $(@D)
-	qcc -Vgcc_nto$* $(CFLAGS) -o $@ $<
+# Every demo/demo_*.c is one program, built for each CPU type: one rule per type.
+define demo_rule
+build/$(1)/demo_%: demo/demo_%.c demo/demo.h
+	@mkdir -p $$(@D)
+	qcc -Vgcc_nto$(1) $$(CFLAGS) -o $$@ $$<
+endef
+$(foreach a,$(QNX_ARCHS),$(eval $(call demo_rule,$(a))))
 
 # Each tests/test_*.c is its own program. The address and undefined-behaviour
 # checkers are on, so a bad pointer in the tracker fails a test. The msgscope

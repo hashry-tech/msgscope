@@ -1,0 +1,100 @@
+TIME          CALL                                      TYPE              TOTAL       OWN  RESULT
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      sys_conf            2us       2us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/16      sys_conf            1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/16      mem_map            36us      36us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      combine             3us       3us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      combine             3us       3us  ENOENT
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      combine             4us       4us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      read                1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      read                3us       3us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      read                9us       9us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      mem_map             2us       2us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      mem_map             5us       5us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      mem_map             8us       8us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      mem_map             5us       5us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      mem_map            39us      39us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      read                2us       2us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      close               1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      mem_map            16us      16us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      combine             3us       3us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      combine             1us       1us  ENOENT
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      combine            29us      29us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      read                1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/14      read                1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      read                1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      mem_map             2us       2us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      mem_map             3us       3us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      mem_map             4us       4us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      mem_map             3us       3us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      read                1us       1us  ok
+20:11:55.104  demo_client/1 > procnto-smp-instr/13      close               1us       1us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/13      sys_conf           30us      30us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/14      mem_ctrl           85us      85us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/13      mem_ctrl           42us      42us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/13      mem_ctrl            2us       2us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/13      mem_ctrl            2us       2us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/14      mem_ctrl            1us       1us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/14      open                3us       3us  ok
+20:11:55.105  demo_client/1 > procnto-smp-instr/14      open                4us       4us  ok
+DEADLOCK  3 calls can never end by themselves (blocked for 1.2s)
+          demo_client/1 > demo_relay/1  received
+          demo_relay/1 > demo_server/1  received
+          demo_server/1 > demo_relay    not received: every thread of demo_relay is stuck
+          Only a timeout, a signal or the end of a program can end this.
+20:12:00.114  demo_server/1 > procnto-smp-instr/13      close               4us       4us  ok
+20:12:00.114  demo_client/1 > demo_relay/1              0x200          5009.1ms      36us  ESRCH        0%
+                demo_relay/1 > demo_server/1            0x200          5009.0ms      15us  ESRCH        0%
+                  demo_server/1 > demo_relay            0x200          5009.0ms  5009.0ms  EL3HLT     100% <
+20:12:00.114  demo_relay/1 > procnto-smp-instr/13       open                4us       4us  ok
+20:12:00.114  demo_server/1 > procnto-smp-instr/13      close               2us       2us  ok
+20:12:00.114  demo_relay/1 > procnto-smp-instr/13       open                3us       3us  ok
+20:12:00.114  demo_client/1 > pipe/4                    devctl             12us      12us  ENOSYS
+20:12:00.114  demo_server/1 > pipe/5                    close              30us      30us  ok
+20:12:00.114  demo_relay/1 > pipe/5                     write              10us      10us  ok
+20:12:00.114  demo_client/1 > pipe/5                    write               4us       4us  ok
+20:12:00.114  demo_server/1 > procnto-smp-instr/13      mem_ctrl          131us     131us  ok
+20:12:00.114  demo_relay/1 > pipe/5                     write               3us       3us  ok
+20:12:00.114  demo_relay/1 > pipe/3                     write             132us     132us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               4us       4us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               3us       3us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/5                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/5                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/5                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               3us       3us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/5                     write               2us       2us  ok
+20:12:00.115  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               8us       8us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write              24us      24us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     write               2us       2us  ok
+20:12:00.116  demo_relay/1 > procnto-smp-instr/15       close               9us       9us  ok
+20:12:00.116  demo_relay/1 > procnto-smp-instr/15       close               5us       5us  ok
+20:12:00.116  demo_relay/1 > procnto-smp-instr/15       close               1us       1us  ok
+20:12:00.116  demo_relay/1 > pipe/3                     close               8us       8us  ok
+20:12:00.116  demo_relay/1 > procnto-smp-instr/15       mem_ctrl           35us      35us  ok
+DEADLOCK over after 5.3s
+20:12:00.615  demo_client/1 > procnto-smp-instr/15      close              26us      26us  ok
+20:12:00.616  demo_client/1 > pipe/3                    close              66us      66us  ok
+20:12:00.616  demo_client/1 > pipe/5                    close              31us      31us  ok
+20:12:00.616  demo_client/1 > procnto-smp-instr/15      mem_ctrl          487us     487us  ok

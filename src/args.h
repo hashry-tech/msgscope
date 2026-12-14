@@ -4,10 +4,10 @@
 
 #include <stddef.h>
 
-enum ms_view { VIEW_LINES, VIEW_TABLE, VIEW_JSON };
+enum ms_view { VIEW_LINES, VIEW_TABLE, VIEW_JSON, VIEW_CHAINS };
 
 struct ms_args {
-    enum ms_view view;        /* the lines view unless --table or --json */
+    enum ms_view view;        /* the lines view unless --table, --json or --chains */
     int          pid;         /* --pid N; 0 when not given */
     const char  *name;        /* --name TEXT; NULL when not given */
     long long    min_us;      /* --min-us N; 0 when not given */

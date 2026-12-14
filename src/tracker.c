@@ -13,14 +13,27 @@
  *
  * The first rule is: never show a wrong call. When the events do not add up,
  * the call is dropped and counted in `partial`.
+ *
+ * Calls inside calls (docs/models/Chains.tla). Every call gets an id where it
+ * begins. If the thread that begins it holds a client's message at that
+ * moment (it received it and has not answered), the new call is linked to
+ * that client's call. The link is sure when the thread holds exactly one
+ * message and its process works "one message per thread". A process that was
+ * seen not to (see mark_process) is marked, and its links are guesses.
+ *
+ * Deadlocks. The tracker keeps the list of live threads per process. A
+ * blocked call is stuck when every live thread of its server is itself the
+ * client of a stuck call: nobody is left who could receive or reply. See
+ * find_knots.
  */
 #include "tracker.h"
 
 #include <stdlib.h>
 #include <string.h>
 
-#define BUCKETS  256
-#define MAX_CPUS 64
+#define BUCKETS   256
+#define MAX_CPUS  64
+#define MAX_DEPTH 16      /* a call deeper than this in a chain starts again as a top call */
 
 /*
  * PH_SENT      the message is sent; the server has not received it
@@ -45,6 +58,19 @@ struct entry {
     int           phantom;         /* not a call at all: a dead thread that may get a reply with no send (exec) */
     enum ms_result answer;         /* PH_ANSWERED: how the server ended it */
     uint64_t      t_send, t_recv, t_leave, t_end;   /* t_end: PH_ANSWERED, the time of the reply */
+    uint64_t      id;              /* the call's number; 0 for an entry that is not a call (phantom) */
+    uint64_t      parent_id;       /* the call this one was made inside; 0 for none */
+    uint64_t      root_id;         /* the top call of its chain; its own id when it has no parent */
+    int           depth;           /* 0 for a top call */
+    int           guess;           /* the parent is not sure */
+    int           handed;          /* another thread answered than the one that received */
+    int           stuck, knot;     /* scratch of find_knots(): only valid right after it ran */
+};
+
+/* A live thread. It is here from its first thread event until it is dead. */
+struct thr {
+    struct thr *next;
+    int         pid, tid;
 };
 
 struct runner { int known, pid, tid; };
@@ -56,6 +82,10 @@ struct tracker {
     struct runner    cpu[MAX_CPUS];   /* which thread runs on each CPU, when we know */
     struct ms_counts counts;
     uint64_t         now;             /* the time of the newest event */
+    uint64_t         next_id;         /* the id the last call got; it never goes back */
+    int             *marked;          /* processes seen not to work one message per thread */
+    size_t           n_marked, cap_marked;
+    struct thr      *thread[BUCKETS]; /* the live threads */
 };
 
 static unsigned hash(int pid, int tid)
@@ -85,6 +115,102 @@ static void drop(struct tracker *tr, int pid, int tid)
     free(e);
 }
 
+static const struct entry *find_by_id(const struct tracker *tr, uint64_t id)
+{
+    if (id == 0) return NULL;
+    for (int b = 0; b < BUCKETS; b++)
+        for (const struct entry *e = tr->bucket[b]; e != NULL; e = e->next)
+            if (e->id == id) return e;
+    return NULL;
+}
+
+/* ---- processes that do not work "one message per thread" */
+
+static int is_marked(const struct tracker *tr, int pid)
+{
+    for (size_t i = 0; i < tr->n_marked; i++)
+        if (tr->marked[i] == pid) return 1;
+    return 0;
+}
+
+/*
+ * Marks a process. It is marked when msgscope has seen one of three things:
+ *   1. a reply logged while another thread of the server ran than the one
+ *      that received the message: the server passes messages between threads
+ *   2. a thread that received a message while it still held one
+ *   3. a thread that answered a call msgscope never saw start, while it held
+ *      one msgscope did see: it held two, and one of them from before
+ * From then on a link made by a thread of that process is a guess. The mark
+ * goes when the process ends, and all marks go when events were dropped.
+ */
+static void mark_process(struct tracker *tr, int pid)
+{
+    if (is_marked(tr, pid)) return;
+    if (tr->n_marked == tr->cap_marked) {
+        size_t cap = tr->cap_marked != 0 ? tr->cap_marked * 2 : 16;
+        int   *m = realloc(tr->marked, cap * sizeof(*m));
+        if (m == NULL) return;
+        tr->marked = m;
+        tr->cap_marked = cap;
+    }
+    tr->marked[tr->n_marked++] = pid;
+}
+
+static void unmark_process(struct tracker *tr, int pid)
+{
+    for (size_t i = 0; i < tr->n_marked; i++)
+        if (tr->marked[i] == pid) { tr->marked[i] = tr->marked[--tr->n_marked]; return; }
+}
+
+/* Does this server thread hold x's message? It received it and the call is
+ * still open. A call whose client is dead, or awake with no reply seen, does
+ * not count: nothing says the server still works on it. */
+static int held_by(const struct entry *x, int pid, int tid)
+{
+    return x->phase == PH_RECEIVED && !x->dead && !x->phantom && !x->leaving && x->spid == pid && x->stid == tid;
+}
+
+/* How many messages the thread holds. *newest is the one it received last. */
+static int holds(struct tracker *tr, int pid, int tid, const struct entry *but, struct entry **newest)
+{
+    int n = 0;
+    if (newest != NULL) *newest = NULL;
+    if (tid == 0) return 0;
+    for (int b = 0; b < BUCKETS; b++)
+        for (struct entry *x = tr->bucket[b]; x != NULL; x = x->next) {
+            if (x == but || !held_by(x, pid, tid)) continue;
+            n++;
+            if (newest != NULL && (*newest == NULL || x->t_recv > (*newest)->t_recv ||
+                                   (x->t_recv == (*newest)->t_recv && x->id > (*newest)->id)))
+                *newest = x;
+        }
+    return n;
+}
+
+/* A new call begins in e's thread: it gets its id, and its place in a chain.
+ * No message held: a top call. One: that call is the parent. Several: the one
+ * received last, as a guess. */
+static void link_to_holder(struct tracker *tr, struct entry *e)
+{
+    struct entry *parent;
+    int n = holds(tr, e->cpid, e->ctid, e, &parent);
+
+    e->id = ++tr->next_id;
+    e->parent_id = 0;
+    e->root_id = e->id;
+    e->depth = 0;
+    e->guess = 0;
+    if (n == 0 || parent->id == 0 || parent->depth >= MAX_DEPTH) return;
+    e->parent_id = parent->id;
+    e->root_id = parent->root_id;
+    e->depth = parent->depth + 1;
+    e->guess = n > 1 || is_marked(tr, e->cpid);
+}
+
+/* The thread running on this CPU answered a call msgscope has no start for.
+ * If it holds a message msgscope did see, it held two at once: sign 3. */
+static void unseen_reply(struct tracker *tr, int cpu);
+
 /* Hands out the call and removes its entry. `exit` is the exit event of
  * MsgSend, which holds the result code, or NULL when that event was not seen. */
 static void finish(struct tracker *tr, struct entry *e, enum ms_result result, uint64_t t_end, const struct ms_event *exit)
@@ -100,6 +226,9 @@ static void finish(struct tracker *tr, struct entry *e, enum ms_result result, u
         c.err = exit->err;
         c.status = exit->err == 0 ? exit->status : 0;
     }
+    c.id = e->id; c.parent_id = e->parent_id; c.root_id = e->root_id;
+    c.depth = e->depth; c.guess = e->guess; c.handed = e->handed;
+    c.root_open = e->root_id != e->id && find_by_id(tr, e->root_id) != NULL;
     drop(tr, e->cpid, e->ctid);          /* before the callback: e is no longer used below */
     tr->counts.calls++;
     if (tr->cb != NULL) tr->cb(&c, tr->user);
@@ -163,12 +292,162 @@ static const struct runner *runner_on(const struct tracker *tr, int cpu)
     return &tr->cpu[cpu];
 }
 
+static void unseen_reply(struct tracker *tr, int cpu)
+{
+    const struct runner *r = runner_on(tr, cpu);
+    if (r != NULL && holds(tr, r->pid, r->tid, NULL, NULL) > 0) mark_process(tr, r->pid);
+}
+
 /* The thread no longer runs anywhere we know of. */
 static void not_running(struct tracker *tr, int pid, int tid)
 {
     for (int i = 0; i < MAX_CPUS; i++)
         if (tr->cpu[i].known && tr->cpu[i].pid == pid && tr->cpu[i].tid == tid)
             tr->cpu[i].known = 0;
+}
+
+/* ---- the live threads. Hashed by process and thread: most trace events are
+ * thread states, and each one looks its thread up here. Walking one process's
+ * threads means walking the whole table, which only the deadlock check does. */
+
+static struct thr **thread_slot(struct tracker *tr, int pid, int tid)
+{
+    struct thr **pp = &tr->thread[hash(pid, tid)];
+    while (*pp != NULL && !((*pp)->pid == pid && (*pp)->tid == tid))
+        pp = &(*pp)->next;
+    return pp;
+}
+
+static void thread_seen(struct tracker *tr, int pid, int tid)
+{
+    struct thr **pp = thread_slot(tr, pid, tid);
+    if (*pp != NULL) return;
+    struct thr *t = calloc(1, sizeof(*t));
+    if (t == NULL) return;
+    t->pid = pid; t->tid = tid;
+    *pp = t;
+}
+
+static void thread_gone(struct tracker *tr, int pid, int tid)
+{
+    struct thr **pp = thread_slot(tr, pid, tid);
+    struct thr  *t = *pp;
+    if (t == NULL) return;
+    *pp = t->next;
+    free(t);
+}
+
+static void threads_gone(struct tracker *tr, int pid)
+{
+    for (int b = 0; b < BUCKETS; b++) {
+        struct thr **pp = &tr->thread[b];
+        while (*pp != NULL) {
+            struct thr *t = *pp;
+            if (t->pid != pid) { pp = &t->next; continue; }
+            *pp = t->next;
+            free(t);
+        }
+    }
+}
+
+static void threads_clear(struct tracker *tr)
+{
+    for (int b = 0; b < BUCKETS; b++) {
+        struct thr *t = tr->thread[b];
+        while (t != NULL) {
+            struct thr *next = t->next;
+            free(t);
+            t = next;
+        }
+        tr->thread[b] = NULL;
+    }
+}
+
+/* ---- deadlocks */
+
+/* A call that "blocked now" shows: blocked, its client alive and not awake. */
+static int is_open(const struct entry *e)
+{
+    return !e->leaving && !e->dead && is_blocked(e);
+}
+
+/* Can this server still take a message or answer one? Yes when one of its
+ * live threads is not the client of a stuck call. Also yes when no thread of
+ * it is known: then nothing says that they are all stuck. */
+static int server_can_move(struct tracker *tr, int pid)
+{
+    int known = 0;
+    for (int b = 0; b < BUCKETS; b++)
+        for (const struct thr *t = tr->thread[b]; t != NULL; t = t->next) {
+            if (t->pid != pid) continue;
+            known = 1;
+            const struct entry *e = find(tr, pid, t->tid);
+            if (e == NULL || !e->stuck) return 1;
+        }
+    return !known;
+}
+
+/* The oldest stuck call that has no knot number yet. */
+static struct entry *oldest_loose(struct tracker *tr)
+{
+    struct entry *best = NULL;
+    for (int b = 0; b < BUCKETS; b++)
+        for (struct entry *e = tr->bucket[b]; e != NULL; e = e->next)
+            if (e->stuck && e->knot == 0 &&
+                (best == NULL || e->t_send < best->t_send || (e->t_send == best->t_send && e->id < best->id)))
+                best = e;
+    return best;
+}
+
+/*
+ * Works out which open calls are stuck, and gives each group of them that
+ * hangs together a knot number, from 1, the knot with the oldest call first.
+ *
+ * Start with every open call. Take away each call whose server can still
+ * move. That frees the client of that call, which may let another server
+ * move, so go round until nothing changes. What is left can never end by
+ * itself: every thread that could receive or reply is waiting inside the set.
+ *
+ * A reply-blocked call is judged the same way as a send-blocked one, by all
+ * threads of the server and not only by the one that received. A server may
+ * pass the message to another thread, and the trace does not show that
+ * (finding F2 of the Chains model: a loop of blocked threads is no deadlock while one
+ * thread of a server is free).
+ */
+static void find_knots(struct tracker *tr)
+{
+    size_t stuck = 0;
+    for (int b = 0; b < BUCKETS; b++)
+        for (struct entry *e = tr->bucket[b]; e != NULL; e = e->next) {
+            e->stuck = is_open(e);
+            e->knot = 0;
+            stuck += (size_t)e->stuck;
+        }
+    if (stuck == 0) return;
+
+    for (int changed = 1; changed; ) {
+        changed = 0;
+        for (int b = 0; b < BUCKETS; b++)
+            for (struct entry *e = tr->bucket[b]; e != NULL; e = e->next)
+                if (e->stuck && server_can_move(tr, e->spid)) { e->stuck = 0; changed = 1; }
+    }
+
+    /* Two stuck calls hang together when the client of one is a thread of the
+     * server the other waits on. A knot is all that hangs together. */
+    int knots = 0;
+    for (struct entry *first = oldest_loose(tr); first != NULL; first = oldest_loose(tr)) {
+        first->knot = ++knots;
+        for (int grew = 1; grew; ) {
+            grew = 0;
+            for (int b = 0; b < BUCKETS; b++)
+                for (struct entry *e = tr->bucket[b]; e != NULL; e = e->next) {
+                    if (!e->stuck || e->knot != 0) continue;
+                    for (int b2 = 0; b2 < BUCKETS && e->knot == 0; b2++)
+                        for (const struct entry *k = tr->bucket[b2]; k != NULL; k = k->next)
+                            if (k->knot == knots && (k->cpid == e->spid || e->cpid == k->spid)) { e->knot = knots; grew = 1; break; }
+                }
+        }
+    }
 }
 
 struct tracker *tracker_new(ms_call_cb cb, void *user)
@@ -184,6 +463,8 @@ void tracker_free(struct tracker *tr)
 {
     if (tr == NULL) return;
     clear_all(tr);
+    threads_clear(tr);
+    free(tr->marked);
     free(tr);
 }
 
@@ -215,6 +496,7 @@ static void on_enter(struct tracker *tr, const struct ms_event *ev)
     e->exact = 1;
     e->mtype = ev->mtype;
     e->msub = ev->msub;
+    link_to_holder(tr, e);               /* the call begins here: its id, and the call it is made inside */
 }
 
 /* SND_MESSAGE: the thread running on that CPU starts a call to the server ev->pid. */
@@ -233,6 +515,7 @@ static void on_send(struct tracker *tr, const struct ms_event *ev)
         if (e != NULL) retire(tr, e);
         e = add(tr, r->pid, r->tid);
         if (e == NULL) return;
+        link_to_holder(tr, e);           /* the call begins here */
     }
     e->spid = ev->pid;
     e->rcvid = ev->rcvid;
@@ -254,7 +537,11 @@ static void on_receive(struct tracker *tr, const struct ms_event *ev)
     best->phase = PH_RECEIVED;
     best->t_recv = ev->t_ns;
     const struct runner *r = runner_on(tr, ev->cpu);
-    if (r != NULL && r->pid == best->spid) best->stid = r->tid;
+    if (r != NULL && r->pid == best->spid) {
+        best->stid = r->tid;
+        /* Sign 2: the thread takes a message while it still holds one. */
+        if (holds(tr, best->spid, best->stid, best, NULL) > 0) mark_process(tr, best->spid);
+    }
 }
 
 /* REPLY_MESSAGE or MSG_ERROR to the client thread ev->pid, ev->tid. */
@@ -264,6 +551,7 @@ static void on_reply(struct tracker *tr, const struct ms_event *ev, enum ms_resu
     if (e == NULL) {
         tr->counts.partial++;            /* a call that started before we did, or one we lost */
         tr->counts.no_start++;
+        unseen_reply(tr, ev->cpu);
         return;
     }
     if (e->phantom) {
@@ -279,6 +567,7 @@ static void on_reply(struct tracker *tr, const struct ms_event *ev, enum ms_resu
         else                         drop(tr, ev->pid, ev->tid);
         tr->counts.partial++;
         tr->counts.no_start++;
+        unseen_reply(tr, ev->cpu);
         return;
     }
     /* A reply is logged while the replying thread runs. If we know that
@@ -289,9 +578,22 @@ static void on_reply(struct tracker *tr, const struct ms_event *ev, enum ms_resu
         drop(tr, ev->pid, ev->tid);
         tr->counts.partial++;
         tr->counts.wrong_server++;
+        unseen_reply(tr, ev->cpu);
         return;
     }
     if (e->stid == 0 && r != NULL) e->stid = r->tid;
+    if (r != NULL && e->stid != 0 && r->tid != e->stid && !e->handed) {
+        /* Sign 1: another thread answers than the one that received. The
+         * server passed the message on, and the trace did not show when. So
+         * the calls the receiving thread made "inside" this one are guesses:
+         * those still open are marked here, and `handed` tells whoever shows
+         * the ones that already ended. */
+        e->handed = 1;
+        mark_process(tr, e->spid);
+        for (int b = 0; b < BUCKETS; b++)
+            for (struct entry *x = tr->bucket[b]; x != NULL; x = x->next)
+                if (x->parent_id == e->id) x->guess = 1;
+    }
     if (e->exact && !e->dead) {
         /* The call began with an entry event, so an exit event will follow
          * when the client runs again, and that holds the result code. Keep
@@ -353,6 +655,15 @@ void tracker_feed(struct tracker *tr, const struct ms_event *ev)
         e = find(tr, ev->pid, ev->tid);
         if (e != NULL && e->dead) drop(tr, ev->pid, ev->tid);
     }
+
+    /* The live threads. A trace begins with a state for every thread there
+     * is, so the list is whole from the start. Dropped events do not empty it. */
+    if (ev->type == MS_RUNNING || ev->type == MS_READY || ev->type == MS_BLOCKED || ev->type == MS_OTHER_STATE || ev->type == MS_CREATED)
+        thread_seen(tr, ev->pid, ev->tid);
+    else if (ev->type == MS_DEAD)
+        thread_gone(tr, ev->pid, ev->tid);
+    else if (ev->type == MS_PROC_GONE)
+        threads_gone(tr, ev->pid);
 
     switch (ev->type) {
     case MS_RUNNING:
@@ -460,6 +771,7 @@ void tracker_feed(struct tracker *tr, const struct ms_event *ev)
         break;
 
     case MS_PROC_GONE:
+        unmark_process(tr, ev->pid);                  /* a new program with this id starts clean */
         for (int i = 0; i < MAX_CPUS; i++)
             if (tr->cpu[i].known && tr->cpu[i].pid == ev->pid)
                 tr->cpu[i].known = 0;
@@ -490,6 +802,7 @@ void tracker_feed(struct tracker *tr, const struct ms_event *ev)
         flush_answered(tr);
         clear_all(tr);
         memset(tr->cpu, 0, sizeof(tr->cpu));
+        tr->n_marked = 0;                             /* the end of a marked process may be among what was lost */
         tr->counts.gaps++;
         tr->counts.lost += ev->dropped;
         break;
@@ -519,6 +832,20 @@ const struct ms_counts *tracker_counts(const struct tracker *tr)
     return &tr->counts;
 }
 
+int tracker_has(const struct tracker *tr, uint64_t id)
+{
+    return find_by_id(tr, id) != NULL;
+}
+
+size_t tracker_threads(const struct tracker *tr, int pid)
+{
+    size_t n = 0;
+    for (int b = 0; b < BUCKETS; b++)
+        for (const struct thr *t = tr->thread[b]; t != NULL; t = t->next)
+            if (pid == 0 || t->pid == pid) n++;
+    return n;
+}
+
 uint64_t tracker_now(const struct tracker *tr)
 {
     return tr->now;
@@ -527,14 +854,19 @@ uint64_t tracker_now(const struct tracker *tr)
 size_t tracker_open(const struct tracker *tr, struct ms_open *out, size_t max)
 {
     size_t n = 0;
+    /* The knot numbers are worked out for this look. They are scratch in the
+     * entries, and change nothing a caller can see but what is copied out here. */
+    if (out != NULL && max > 0) find_knots((struct tracker *)tr);
     for (int b = 0; b < BUCKETS; b++) {
         for (const struct entry *e = tr->bucket[b]; e != NULL; e = e->next) {
-            if (e->leaving || e->dead || !is_blocked(e)) continue;
+            if (!is_open(e)) continue;
             if (out != NULL && n < max) {
                 out[n].cpid = e->cpid; out[n].ctid = e->ctid;
                 out[n].spid = e->spid; out[n].stid = e->stid;
                 out[n].t_send = e->t_send; out[n].t_recv = e->t_recv;
                 out[n].received = e->phase == PH_RECEIVED;
+                out[n].id = e->id; out[n].parent_id = e->parent_id; out[n].root_id = e->root_id;
+                out[n].knot = e->knot;
             }
             n++;
         }

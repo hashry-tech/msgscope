@@ -3,7 +3,7 @@
 #include "fmt.h"
 #include "msgnames.h"
 
-static void put_side(struct buf *b, const char *key, const struct names *nm, int pid, int tid)
+void json_side(struct buf *b, const char *key, const struct names *nm, int pid, int tid)
 {
     buf_printf(b, "\"%s\":{\"pid\":%d,\"tid\":", key, pid);
     if (tid != 0) buf_printf(b, "%d", tid);
@@ -25,6 +25,12 @@ static void put_side(struct buf *b, const char *key, const struct names *nm, int
  *          null when the trace does not say
  * status   the value MsgSend returned, when ok
  * errno, error   the error number and its QNX name, when not ok
+ * id       the call's number in this run of msgscope, from 1
+ * parent   the id of the call it was made inside; null for a top call
+ * root     the id of the top call of its chain; its own id for a top call
+ * guess    true when msgscope is not sure of the parent
+ * handed   true when another thread answered the call than the one that
+ *          received it: the calls made inside it are then guesses too
  *
  * For a batch (docs/wire-format.md): k is "call", and show_type and
  * show_result are the words the lines view prints under TYPE and RESULT, so
@@ -37,9 +43,9 @@ void call_json(struct buf *b, const struct ms_call *c, const struct names *nm, c
 
     buf_puts(b, for_batch ? "{\"k\":\"call\"," : "{");
     buf_printf(b, "\"t\":\"%s\",\"end_us\":%llu,", tod, (unsigned long long)(c->t_end / 1000));
-    put_side(b, "client", nm, c->cpid, c->ctid);
+    json_side(b, "client", nm, c->cpid, c->ctid);
     buf_puts(b, ",");
-    put_side(b, "server", nm, c->spid, c->stid);
+    json_side(b, "server", nm, c->spid, c->stid);
 
     if (c->t_recv != 0) buf_printf(b, ",\"wait_us\":%llu", (unsigned long long)((c->t_recv - c->t_send) / 1000));
     else                buf_puts(b, ",\"wait_us\":null");
@@ -65,6 +71,13 @@ void call_json(struct buf *b, const struct ms_call *c, const struct names *nm, c
         buf_printf(b, ",\"ok\":false,\"status\":null,\"errno\":%d,\"error\":", c->err);
         buf_json_string(b, msg_errno_name(c->err));
     }
+
+    /* Where the call stands in its chain. A reader builds the tree from these alone. */
+    buf_printf(b, ",\"id\":%llu,\"parent\":", (unsigned long long)c->id);
+    if (c->parent_id != 0) buf_printf(b, "%llu", (unsigned long long)c->parent_id);
+    else                   buf_puts(b, "null");
+    buf_printf(b, ",\"root\":%llu,\"guess\":%s,\"handed\":%s", (unsigned long long)c->root_id,
+               c->guess ? "true" : "false", c->handed ? "true" : "false");
 
     if (for_batch) {
         char type[32], outcome[32];

@@ -51,7 +51,7 @@ if run replay_lines 0 --read tests/fixtures/t3a.kev; then
     else bad replay_lines "$n lines (expected 600: a header and 599 calls), $demo demo calls (expected 2)" "stderr: $(cat "$T/err")"; fi
 fi
 
-# ---- replay: the filters (c15 through the command line)
+# ---- replay: the filters (through the command line)
 if run filter_name 0 --read tests/fixtures/t3a.kev --name demo_; then
     other=$(tail -n +2 "$T/out" | grep -v -c 'demo_')
     demo=$(grep -c 'demo_client/1  *demo_server/1 ' "$T/out")
@@ -69,14 +69,14 @@ fi
 
 # ---- replay: JSON and the table
 if run replay_json 0 --read tests/fixtures/t3a.kev --json; then
-    notjson=$(grep -v -c '^{"t":".*"result":"[a-z]*","type":.*"error":[^,]*}$' "$T/out")
+    notjson=$(grep -v -c '^{"t":".*"result":"[a-z]*","type":.*"error":[^,]*,"id":[0-9]*,"parent":[a-z0-9]*,"root":[0-9]*,"guess":[a-z]*,"handed":[a-z]*}$' "$T/out")
     [ "$(lines)" = "599" ] && [ "$notjson" = "0" ] && ok replay_json || bad replay_json "$(lines) lines, $notjson not shaped like JSON"
 fi
 if run replay_json_types 0 --read tests/fixtures/t9a.kev --json; then
-    notjson=$(grep -v -c '^{"t":".*"result":"[a-z]*","type":.*"error":[^,]*}$' "$T/out")
-    demo=$(grep -c '"name":"demo_client".*"name":"demo_server".*"type":null,"type_id":512,"ok":true,"status":0,"errno":null,"error":null}$' "$T/out")
+    notjson=$(grep -v -c '^{"t":".*"result":"[a-z]*","type":.*"error":[^,]*,"id":[0-9]*,"parent":[a-z0-9]*,"root":[0-9]*,"guess":[a-z]*,"handed":[a-z]*}$' "$T/out")
+    demo=$(grep -c '"name":"demo_client".*"name":"demo_server".*"type":null,"type_id":512,"ok":true,"status":0,"errno":null,"error":null,"id":[0-9]*,"parent":null,"root":[0-9]*,"guess":false,"handed":false}$' "$T/out")
     writes=$(grep -c '"type":"_IO_WRITE","type_id":258,"ok":true' "$T/out")
-    noent=$(grep -c '"ok":false,"status":null,"errno":2,"error":"ENOENT"}$' "$T/out")
+    noent=$(grep -c '"ok":false,"status":null,"errno":2,"error":"ENOENT","id":[0-9]*,.*"handed":[a-z]*}$' "$T/out")
     [ "$(lines)" = "467" ] && [ "$notjson" = "0" ] && [ "$demo" = "5" ] && [ "$writes" -gt 0 ] && [ "$noent" = "36" ] && ok replay_json_types ||
         bad replay_json_types "$(lines) lines, $notjson not shaped like JSON, $demo demo calls (expected 5), $writes writes, $noent ENOENT (expected 36)"
 fi
@@ -123,12 +123,103 @@ run no_types_flag 0 --read tests/fixtures/t9a.kev --name demo_client --no-types 
 # tests/fixtures/<trace>.expected holds what `msgscope --read <trace>.kev --name demo_` must print.
 # How those files were made and checked: tests/fixtures/README.md
 differ=""
-for trace in t3a t3c t3d t3e t3f t9a t9b t9c; do
+for trace in t3a t3c t3d t3e t3f t9a t9b t9c t15a t15b; do
     if [ ! -f "tests/fixtures/$trace.expected" ]; then differ="$differ $trace(no .expected file)"; continue; fi
     "$M" --read "tests/fixtures/$trace.kev" --name demo_ > "$T/out" 2> "$T/err" || differ="$differ $trace(exit code)"
     cmp -s "$T/out" "tests/fixtures/$trace.expected" || differ="$differ $trace"
 done
 [ -z "$differ" ] && ok test_replay_fixtures || bad test_replay_fixtures "the output differs from tests/fixtures/*.expected for:$differ"
+
+# ---- --chains: one tree per top call
+# hand-chain.kev and hand-deadlock.kev were made by hand, so that a chain and a deadlock are the
+# same on every run. Their .expected files were worked out from the times in the traces, not
+# made by msgscope: tests/fixtures/README.md
+H=tests/fixtures/hand-chain
+run chains_hand_trace 0 --read $H.kev --chains --name demo_ &&
+    { cmp -s "$T/out" $H.chains.expected && has err '^msgscope: 10 calls shown, 0 partial' && ok chains_hand_trace ||
+      bad chains_hand_trace "the output differs from $H.chains.expected" "$(head -3 "$T/out")" "stderr: $(cat "$T/err")"; }
+# edge case: only the inner call matches the filter. The whole tree prints.
+run chains_filter_by_name 0 --read $H.kev --chains --name demo_server &&
+    { cmp -s "$T/out" $H.chains.expected && ok chains_filter_by_name || bad chains_filter_by_name "$(head -3 "$T/out")"; }
+run chains_filter_by_pid 0 --read $H.kev --chains --pid 5003 &&
+    { cmp -s "$T/out" $H.chains.expected && ok chains_filter_by_pid || bad chains_filter_by_pid "$(head -3 "$T/out")"; }
+# --min-us is held against the top call: 61 ms. The call inside it took 50 ms and still shows.
+if run chains_min_us 0 --read $H.kev --chains --min-us 55000; then
+    same=no; cmp -s "$T/out" $H.chains.expected && same=yes
+    "$M" --read $H.kev --chains --min-us 70000 > "$T/out" 2> "$T/err"
+    [ "$same" = "yes" ] && [ "$(lines)" = "1" ] && has err '^msgscope: 0 calls shown' && ok chains_min_us ||
+        bad chains_min_us "with 55000 the same as the expected file: $same" "with 70000: $(lines) lines (expected 1, the header)"
+fi
+# The lines view of the same trace is what it was: one line per call, the inner call first.
+run chains_trace_in_lines 0 --read $H.kev --name demo_ &&
+    { [ "$(lines)" = "11" ] && [ "$(grep -c '^14:01:4[0-2]\.[05]60  demo_relay/1  *demo_server/1  *0x200  *20us  *50.0ms  *50.0ms  ok$' "$T/out")" = "5" ] &&
+      ! has out '>' && ok chains_trace_in_lines || bad chains_trace_in_lines "$(head -3 "$T/out")"; }
+# A recorded trace: every call the lines view shows is in a tree, once. t9d holds real chains,
+# and procnto is a server msgscope is not sure of.
+"$M" --read tests/fixtures/t9d.kev 2> "$T/err" > /dev/null; shown=$(sed -n 's/^msgscope: \([0-9]*\) calls shown.*/\1/p' "$T/err")
+if run chains_recorded_trace 0 --read tests/fixtures/t9d.kev --chains; then
+    inner=$(grep -c '^   ' "$T/out"); guesses=$(grep -c '^  *? procnto-smp-instr' "$T/out"); most=$(grep -c '% <$' "$T/out")
+    if [ -n "$shown" ] && has err "^msgscope: $shown calls shown" && [ "$(lines)" = "$((shown + 1))" ] &&
+       [ "$inner" -gt 20 ] && [ "$guesses" -gt 0 ] && [ "$most" -gt 10 ] && ! has out 'DEADLOCK'; then ok chains_recorded_trace
+    else bad chains_recorded_trace "$(lines) lines for $shown calls, $inner inner lines, $guesses guesses, $most trees with a mark" "stderr: $(cat "$T/err")"; fi
+fi
+# The chain as recorded on the target: demo_client > demo_relay (works 10 ms) > demo_server (works 50 ms).
+run chains_replay 0 --read tests/fixtures/t15a.kev --chains --name demo_ &&
+    { cmp -s "$T/out" tests/fixtures/t15a.chains.expected &&
+      [ "$(grep -c '^[0-9:.]*  demo_client/1 > demo_relay/1  *0x200  *6[3-6]\.[0-9]ms  *1[01]\.[0-9]ms  ok  *1[6-8]%$' "$T/out")" = "5" ] &&
+      [ "$(grep -c '^  *demo_relay/1 > demo_server/1  *0x200  *5[1-5]\.[0-9]ms  *5[1-5]\.[0-9]ms  ok  *8[2-4]% <$' "$T/out")" = "5" ] &&
+      ! grep -q -E '  (late|early|orphan)$' "$T/out" && ok chains_replay ||
+      bad chains_replay "the output differs from tests/fixtures/t15a.chains.expected" "$(grep 0x200 "$T/out" | head -4)"; }
+run chains_and_table 2 --chains --table && { has err '--chains' && ok chains_and_table || bad chains_and_table "$(cat "$T/err")"; }
+
+# ---- the deadlock alarm, in every view
+D=tests/fixtures/hand-deadlock
+run deadlock_hand_trace 0 --read $D.kev --name demo_ &&
+    { cmp -s "$T/out" $D.expected && has err ', 1 deadlock$' && ok deadlock_hand_trace ||
+      bad deadlock_hand_trace "the output differs from $D.expected" "$(head -8 "$T/out")" "stderr: $(cat "$T/err")"; }
+run deadlock_in_chains 0 --read $D.kev --chains --name demo_ &&
+    { cmp -s "$T/out" $D.chains.expected && ok deadlock_in_chains || bad deadlock_in_chains "$(head -9 "$T/out")"; }
+# The alarm is not narrowed by --name: nobody wants to miss a deadlock for a filter.
+run deadlock_despite_filter 0 --read $D.kev --name no_such_program &&
+    { [ "$(grep -c '^DEADLOCK  3 calls' "$T/out")" = "1" ] && [ "$(grep -c '^DEADLOCK over after 5.1s$' "$T/out")" = "1" ] && [ "$(lines)" = "7" ] &&
+      ok deadlock_despite_filter || bad deadlock_despite_filter "$(cat "$T/out")"; }
+if run deadlock_json 0 --read $D.kev --json; then
+    alarms=$(grep -c '^{"event":"deadlock","t":"14:01:42.000","blocked_us":1497950,"n":3,"calls":\[{"id":1,.*"received":false,"open_us":1497950}\]}$' "$T/out")
+    overs=$(grep -c '^{"event":"deadlock_over","t":"14:01:45.600","lasted_us":5097950}$' "$T/out")
+    calls=$(grep -v '"event"' "$T/out" | grep -c '^{"t":".*"error":"ESRCH","id":[0-9]*,.*"handed":false}$')
+    [ "$alarms" = "1" ] && [ "$overs" = "1" ] && [ "$calls" = "2" ] && [ "$(lines)" = "4" ] && ok deadlock_json ||
+        bad deadlock_json "$alarms alarm lines, $overs over lines, $calls call lines, $(lines) lines"
+fi
+# The table shows a deadlock while it lasts. The first 2631 bytes of the trace end before
+# demo_server is killed (tests/fake/hand_trace.py prints that number).
+head -c 2631 $D.kev > "$T/on.kev"
+if run deadlock_in_table 0 --read "$T/on.kev" --table; then
+    line2=$(sed -n 2p "$T/out")
+    "$M" --read $D.kev --table > "$T/out2" 2> /dev/null
+    [ "$line2" = "DEADLOCK  demo_client/1 > demo_relay/1 > demo_server/1 > demo_relay  (4.9s)" ] && has out '^demo_server  *demo_relay  *0 .* 1 (4898.0ms)$' &&
+        ! grep -q DEADLOCK "$T/out2" && ok deadlock_in_table || bad deadlock_in_table "line 2: $line2" "$(cat "$T/out")"
+fi
+# The deadlock as recorded on the target: demo_server --call-back, slain five seconds after the call.
+run deadlock_replay 0 --read tests/fixtures/t15b.kev --name demo_ &&
+    { [ "$(grep -c '^DEADLOCK  3 calls can never end by themselves (blocked for 1\.[0-9]s)$' "$T/out")" = "1" ] &&
+      has out '^          demo_relay/1 > demo_server/1  received$' &&
+      has out '^          demo_server/1 > demo_relay    not received: every thread of demo_relay is stuck$' &&
+      [ "$(grep -c '^DEADLOCK' "$T/out")" = "2" ] && has out '^DEADLOCK over after 5\.[0-9]s$' && has err ', 1 deadlock$' &&
+      ok deadlock_replay || bad deadlock_replay "$(grep -A4 DEADLOCK "$T/out")" "stderr: $(cat "$T/err")"; }
+# In the chains view its three calls are one tree, and the call nobody could take holds all the time.
+run deadlock_replay_chains 0 --read tests/fixtures/t15b.kev --chains --name demo_ &&
+    { cmp -s "$T/out" tests/fixtures/t15b.chains.expected &&
+      has out '^                  demo_server/1 > demo_relay  *0x200  *5009.0ms  *5009.0ms  EL3HLT  *100% <$' &&
+      ok deadlock_replay_chains || bad deadlock_replay_chains "$(grep -e 0x200 -e DEADLOCK "$T/out")"; }
+run deadlock_quiet 0 --read $D.kev --quiet &&
+    { [ "$(lines)" = "0" ] && has err ', 1 deadlock$' && ok deadlock_quiet || bad deadlock_quiet "$(lines) lines on stdout" "stderr: $(cat "$T/err")"; }
+# Risk: a false alarm. No recorded trace holds a deadlock, and none may be reported.
+alarms=""
+for trace in t3a t3c t3d t3e t3f t4 t9a t9b t9c t9d t15a; do
+    "$M" --read "tests/fixtures/$trace.kev" > "$T/out" 2> "$T/err"
+    if grep -q DEADLOCK "$T/out" || grep -q deadlock "$T/err"; then alarms="$alarms $trace"; fi
+done
+[ -z "$alarms" ] && ok no_deadlock_in_recorded_traces || bad no_deadlock_in_recorded_traces "a deadlock was reported for:$alarms"
 
 # ---- --push: a replayed trace sends its batches to a fleet server
 # tests/fake/ingest.py stands in for the server and keeps every batch it gets.
@@ -149,6 +240,23 @@ if command -v python3 > /dev/null 2>&1; then
         if [ "$files" -ge 4 ] && [ "$calls" = "467" ] && [ "$hellos" = "$files" ] && [ "$full" = "5" ] &&
            cmp -s "$T/out" "$T/plain" && has err "pushed $files batches, 0 dropped"; then ok push_replay
         else bad push_replay "$files batches, $calls calls in their summary rows (expected 467), $hellos hello lines, $full demo calls in full (expected 5)" "stderr: $(cat "$T/err")"; fi
+    fi
+    # A chain goes to the server as a tree: each slow call of the client with the call made inside it.
+    rm -f "$T"/in/*.ndjson
+    if run push_chain 0 --read tests/fixtures/t15a.kev --push "http://127.0.0.1:$PORT" --push-every 86400 --device replay-c --quiet; then
+        tops=$(cat "$T"/in/*.ndjson 2> /dev/null | grep -c '^{"k":"call".*"name":"demo_client".*"name":"demo_relay".*,"id":[0-9]*,"parent":null,"root":[0-9]*,"guess":false,"handed":false,"show_type":"0x200"')
+        inner=$(cat "$T"/in/*.ndjson 2> /dev/null | grep -c '^{"k":"call".*"name":"demo_relay".*"name":"demo_server".*,"id":[0-9]*,"parent":[0-9][0-9]*,"root":[0-9]*,"guess":false,')
+        [ "$tops" = "5" ] && [ "$inner" = "5" ] && has err 'pushed 1 batches, 0 dropped' && ok push_chain ||
+            bad push_chain "$tops top calls and $inner calls inside them in full (expected 5 and 5)" "stderr: $(cat "$T/err")"
+    fi
+    # A deadlock: its three blocked calls are marked in every batch while it lasts, and in none after.
+    rm -f "$T"/in/*.ndjson
+    if run push_deadlock 0 --read tests/fixtures/hand-deadlock.kev --push "http://127.0.0.1:$PORT" --push-every 2 --device replay-d --quiet; then
+        marked=$(cat "$T"/in/*.ndjson 2> /dev/null | grep -c '^{"k":"open".*,"id":[0-9]*,"parent":[a-z0-9]*,"root":1,"stid":[a-z0-9]*,"deadlock":1}$')
+        batches=$(grep -l '"deadlock":1}' "$T"/in/*.ndjson 2> /dev/null | wc -l | tr -d ' ')
+        last=$(ls "$T"/in/*.ndjson 2> /dev/null | tail -1)
+        [ "$marked" = "6" ] && [ "$batches" = "2" ] && ! grep -q '^{"k":"open"' "$last" && has err ', 1 deadlock$' && ok push_deadlock ||
+            bad push_deadlock "$marked marked rows in $batches batches (expected 6 in 2)" "stderr: $(cat "$T/err")"
     fi
     kill $SRV 2> /dev/null; wait $SRV 2> /dev/null
 else

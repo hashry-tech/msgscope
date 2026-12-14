@@ -45,6 +45,10 @@ static struct ms_call a_call(double wait_ms, double service_ms, enum ms_result r
     return c;
 }
 
+/* The five keys that say where a call stands in its chain, for a call that was given no id: the
+ * calls these tests make by hand. The tracker's own calls have ids from 1. */
+#define NO_LINK ",\"id\":0,\"parent\":null,\"root\":0,\"guess\":false,\"handed\":false"
+
 /* Runs a view into a string. */
 static char   *cap_buf;
 static size_t  cap_len;
@@ -286,7 +290,7 @@ static void test_json_view(void)
         "\"client\":{\"pid\":2502680,\"tid\":1,\"name\":\"demo_client\"},"
         "\"server\":{\"pid\":2441238,\"tid\":1,\"name\":\"demo_server\"},"
         "\"wait_us\":2000,\"service_us\":50000,\"total_us\":52000,\"result\":\"reply\","
-        "\"type\":null,\"type_id\":null,\"ok\":null,\"status\":null,\"errno\":null,\"error\":null}\n");
+        "\"type\":null,\"type_id\":null,\"ok\":null,\"status\":null,\"errno\":null,\"error\":null" NO_LINK "}\n");
     free(s);
     names_free(n);
 }
@@ -311,32 +315,32 @@ static void test_json_view_type_and_code(void)   /* six new keys; the old ones s
 
     struct ms_call wr = coded(typed(a_call(0.012, 0.085, MS_REPLIED), 0x102, 0), 0, 64);
     CHECK_STR(json_tail(&wr, n, &w),
-        "\"result\":\"reply\",\"type\":\"_IO_WRITE\",\"type_id\":258,\"ok\":true,\"status\":64,\"errno\":null,\"error\":null}");
+        "\"result\":\"reply\",\"type\":\"_IO_WRITE\",\"type_id\":258,\"ok\":true,\"status\":64,\"errno\":null,\"error\":null" NO_LINK "}");
     free(w);
 
     struct ms_call op = coded(typed(a_call(0.010, 0.041, MS_STATUS), 0x100, 2), 2, 0);
     CHECK_STR(json_tail(&op, n, &w),
-        "\"result\":\"status\",\"type\":\"_IO_CONNECT_OPEN\",\"type_id\":256,\"ok\":false,\"status\":null,\"errno\":2,\"error\":\"ENOENT\"}");
+        "\"result\":\"status\",\"type\":\"_IO_CONNECT_OPEN\",\"type_id\":256,\"ok\":false,\"status\":null,\"errno\":2,\"error\":\"ENOENT\"" NO_LINK "}");
     free(w);
 
     struct ms_call to = coded(typed(a_call(0, 101.8, MS_UNBLOCKED), 0x200, 0), 260, 0);    /* a type with no name: the number alone */
     CHECK_STR(json_tail(&to, n, &w),
-        "\"result\":\"unblocked\",\"type\":null,\"type_id\":512,\"ok\":false,\"status\":null,\"errno\":260,\"error\":\"ETIMEDOUT\"}");
+        "\"result\":\"unblocked\",\"type\":null,\"type_id\":512,\"ok\":false,\"status\":null,\"errno\":260,\"error\":\"ETIMEDOUT\"" NO_LINK "}");
     free(w);
 
     struct ms_call un = coded(typed(a_call(2.0, 50.0, MS_STATUS), 0x106, 0), 999, 0);      /* an error number with no name */
     CHECK_STR(json_tail(&un, n, &w),
-        "\"result\":\"status\",\"type\":\"_IO_DEVCTL\",\"type_id\":262,\"ok\":false,\"status\":null,\"errno\":999,\"error\":null}");
+        "\"result\":\"status\",\"type\":\"_IO_DEVCTL\",\"type_id\":262,\"ok\":false,\"status\":null,\"errno\":999,\"error\":null" NO_LINK "}");
     free(w);
 
     struct ms_call nc = typed(a_call(2.0, 50.0, MS_REPLIED), 0x101, 0);                    /* a type, but no exit event */
     CHECK_STR(json_tail(&nc, n, &w),
-        "\"result\":\"reply\",\"type\":\"_IO_READ\",\"type_id\":257,\"ok\":null,\"status\":null,\"errno\":null,\"error\":null}");
+        "\"result\":\"reply\",\"type\":\"_IO_READ\",\"type_id\":257,\"ok\":null,\"status\":null,\"errno\":null,\"error\":null" NO_LINK "}");
     free(w);
 
     struct ms_call ng = coded(a_call(2.0, 50.0, MS_REPLIED), 0, -5);                       /* a negative status is still a number */
     CHECK_STR(json_tail(&ng, n, &w),
-        "\"result\":\"reply\",\"type\":null,\"type_id\":null,\"ok\":true,\"status\":-5,\"errno\":null,\"error\":null}");
+        "\"result\":\"reply\",\"type\":null,\"type_id\":null,\"ok\":true,\"status\":-5,\"errno\":null,\"error\":null" NO_LINK "}");
     free(w);
     names_free(n);
 }
@@ -354,7 +358,7 @@ static void test_json_view_missing_parts(void)   /* no name, no receive, no serv
         "\"client\":{\"pid\":4242,\"tid\":1,\"name\":null},"
         "\"server\":{\"pid\":2441238,\"tid\":null,\"name\":\"demo_server\"},"
         "\"wait_us\":null,\"service_us\":null,\"total_us\":101800,\"result\":\"unblocked\","
-        "\"type\":null,\"type_id\":null,\"ok\":null,\"status\":null,\"errno\":null,\"error\":null}\n");
+        "\"type\":null,\"type_id\":null,\"ok\":null,\"status\":null,\"errno\":null,\"error\":null" NO_LINK "}\n");
     free(s);
     names_free(n);
 }
@@ -412,12 +416,17 @@ static void json_lines_of(const char *path, unsigned long long want_calls, unsig
         fclose(in);
     }
     char *s = cap_close(r.out);
-    unsigned long long lines = 0, bad = 0, demo = 0, demo_ok = 0;
+    unsigned long long lines = 0, bad = 0, demo = 0, demo_ok = 0, no_id = 0, inside = 0;
     for (char *line = s; line != NULL && *line != '\0'; ) {
         char *nl = strchr(line, '\n');
         if (nl != NULL) *nl = '\0';
         lines++;
         if (!is_json(line)) { if (bad++ < 3) printf("    not JSON: %.120s\n", line); }
+        /* every line says where the call stands in its chain */
+        const char *id = strstr(line, ",\"id\":"), *parent = strstr(line, ",\"parent\":");
+        if (id == NULL || id[6] < '1' || id[6] > '9' || parent == NULL || strstr(line, ",\"root\":") == NULL ||
+            strstr(line, ",\"guess\":") == NULL || strstr(line, ",\"handed\":") == NULL) no_id++;
+        else if (parent[10] >= '1' && parent[10] <= '9') inside++;
         if (strstr(line, "\"name\":\"demo_client\"") && strstr(line, "\"name\":\"demo_server\"")) {
             demo++;
             if (strstr(line, "\"type_id\":512,\"ok\":true,\"status\":0,")) demo_ok++;
@@ -429,6 +438,8 @@ static void json_lines_of(const char *path, unsigned long long want_calls, unsig
     CHECK_EQ(bad, 0);
     CHECK_EQ(demo, want_demo);
     CHECK_EQ(demo_ok, want_demo_ok);
+    CHECK_EQ(no_id, 0);
+    CHECK(inside > 0);                            /* every recorded trace has calls made inside another */
     free(s);
     decoder_free(r.d);
     tracker_free(r.tr);
@@ -592,7 +603,7 @@ static void test_table_view(void)
     struct stats *st = stats_new();
     struct tracker *tr = tracker_new(NULL, NULL);
     struct filter f = { SELF, LOGGER, 0, NULL, 0 };
-    struct view_table v = { st, tr, n, &INFO, &f };
+    struct view_table v = { st, tr, n, &INFO, &f, NULL, 0 };
 
     struct ms_call a = a_call(2, 48, MS_REPLIED), b = a_call(2, 50, MS_REPLIED), c = a_call(0, 101, MS_UNBLOCKED);
     stats_add(st, "demo_client", "demo_server", &a);
@@ -636,7 +647,7 @@ static void test_table_view_before_the_header(void)   /* nothing read yet: it st
     struct names *n = names_new();
     struct stats *st = stats_new();
     struct tracker *tr = tracker_new(NULL, NULL);
-    struct view_table v = { st, tr, n, NULL, NULL };
+    struct view_table v = { st, tr, n, NULL, NULL, NULL, 0 };
     FILE *o = cap_open();
     view_table_draw(o, &v, 20, 0);
     char *s = cap_close(o);
@@ -645,6 +656,365 @@ static void test_table_view_before_the_header(void)   /* nothing read yet: it st
     CHECK(strstr(s, "CLIENT") != NULL);
     free(s);
     tracker_free(tr); stats_free(st); names_free(n);
+}
+
+/* ---------------------------------------------------------------- the chains view */
+
+enum { R = 2600001 };                             /* demo_relay, the program in the middle */
+
+static struct names *chain_names(void)
+{
+    struct names *n = demo_names();
+    names_set(n, R, "./demo_relay");
+    return n;
+}
+
+/* One call of a tree: who called whom, its place, and the time of the calls made directly inside it. */
+static struct chain_node a_node(struct ms_call c, int cpid, int spid, int stid, uint64_t id, uint64_t parent, int depth, double inner_ms)
+{
+    struct chain_node nd;
+    memset(&nd, 0, sizeof(nd));
+    c.cpid = cpid; c.ctid = 1; c.spid = spid; c.stid = stid;
+    c.id = id; c.parent_id = parent; c.root_id = 1; c.depth = depth;
+    nd.call = c;
+    nd.inner_ns = MS(inner_ms);
+    return nd;
+}
+
+/* Does s start with this text? */
+#define STARTS(s, lit) (strncmp((s), lit, sizeof(lit) - 1) == 0)
+
+#define CHAINS_HEADER \
+    "TIME        " "  " "CALL                                    " "  " "TYPE         " "  " "   TOTAL" "  " "     OWN" "  " "RESULT\n"
+
+static void test_chains_view_tree(void)           /* the worked example: 61.3 ms, most of it in demo_server */
+{
+    struct names *n = chain_names();
+    struct chain_node t[3];
+    t[0] = a_node(coded(typed(a_call(0.3, 61.0, MS_REPLIED), 0x200, 0), 0, 0), C, R, 1, 1, 0, 0, 50.2);
+    t[1] = a_node(coded(typed(a_call(0.2, 50.0, MS_REPLIED), 0x200, 0), 0, 0), R, S, 1, 2, 1, 1, 6.0);
+    t[2] = a_node(coded(typed(a_call(0.1, 5.9, MS_REPLIED), 0x102, 0), 0, 64), S, S2, 5, 3, 2, 2, 0);
+
+    FILE *f = cap_open();
+    view_chains_header(f);
+    view_chains_tree(f, t, 3, CHAIN_TREE, n, &INFO);
+    char *s = cap_close(f);
+    CHECK_STR(s,
+        CHAINS_HEADER
+        "00:39:43.812" "  " "demo_client/1 > demo_relay/1            " "  " "0x200        " "  " "  61.3ms" "  " "  11.1ms" "  " "ok       " "  " " 18%\n"
+        "            " "  " "  demo_relay/1 > demo_server/1          " "  " "0x200        " "  " "  50.2ms" "  " "  44.2ms" "  " "ok       " "  " " 72% <\n"
+        "            " "  " "    demo_server/1 > pipe/5              " "  " "write        " "  " "   6.0ms" "  " "   6.0ms" "  " "ok       " "  " " 10%\n");
+    free(s);
+
+    f = cap_open();                               /* a call with nothing inside it: one line, no share */
+    struct chain_node one = a_node(a_call(2.0, 50.0, MS_REPLIED), C, S, 1, 1, 0, 0, 0);
+    view_chains_tree(f, &one, 1, CHAIN_TREE, n, &INFO);
+    s = cap_close(f);
+    CHECK_STR(s,
+        "00:39:43.812" "  " "demo_client/1 > demo_server/1           " "  " "-            " "  " "  52.0ms" "  " "  52.0ms" "  " "reply\n");
+    free(s);
+    names_free(n);
+}
+
+static void test_chains_view_guess_mark(void)     /* a link msgscope is not sure of has "?" in front; claim NeverGuess */
+{
+    struct names *n = chain_names();
+    struct chain_node t[3];
+    t[0] = a_node(a_call(0.3, 9.7, MS_REPLIED), C, S, 2, 1, 0, 0, 6.0);
+    t[1] = a_node(a_call(0.2, 5.8, MS_REPLIED), S, R, 1, 2, 1, 1, 2.5);
+    t[1].call.ctid = 2; t[1].call.guess = 1;      /* demo_server/2 held two messages */
+    t[2] = a_node(a_call(0.1, 2.4, MS_REPLIED), R, S2, 5, 3, 2, 2, 0);
+    t[2].call.guess = 1;
+
+    FILE *f = cap_open();
+    view_chains_tree(f, t, 3, CHAIN_TREE, n, &INFO);
+    char *s = cap_close(f);
+    CHECK_STR(s,
+        "00:39:43.812" "  " "demo_client/1 > demo_server/2           " "  " "-            " "  " "  10.0ms" "  " "   4.0ms" "  " "reply    " "  " " 40% <\n"
+        "            " "  " "? demo_server/2 > demo_relay/1          " "  " "-            " "  " "   6.0ms" "  " "   3.5ms" "  " "reply    " "  " " 35%\n"
+        "            " "  " "  ? demo_relay/1 > pipe/5               " "  " "-            " "  " "   2.5ms" "  " "   2.5ms" "  " "reply    " "  " " 25%\n");
+    free(s);
+    names_free(n);
+}
+
+static void test_chains_view_handed_parent_marks_its_calls(void)   /* F1: another thread answered the call these were made inside */
+{
+    struct names *n = chain_names();
+    struct chain_node t[3];
+    t[0] = a_node(a_call(0.3, 9.7, MS_REPLIED), C, S, 2, 1, 0, 0, 6.0);
+    t[0].call.handed = 1;                         /* demo_server/2 received it, another thread answered */
+    t[1] = a_node(a_call(0.2, 5.8, MS_REPLIED), S, R, 1, 2, 1, 1, 2.0);   /* handed out as sure, before that was known */
+    t[1].call.ctid = 2;
+    t[2] = a_node(a_call(0.1, 1.9, MS_REPLIED), R, S2, 5, 3, 2, 2, 0);    /* inside a call that was not handed: sure */
+
+    FILE *f = cap_open();
+    view_chains_tree(f, t, 3, CHAIN_TREE, n, &INFO);
+    char *s = cap_close(f);
+    CHECK(strstr(s, "\n" "            " "  " "? demo_server/2 > demo_relay/1 ") != NULL);
+    CHECK(strstr(s, "\n" "            " "  " "    demo_relay/1 > pipe/5 ") != NULL);
+    CHECK(strstr(s, "  ? demo_relay") == NULL);
+    free(s);
+    names_free(n);
+}
+
+static void test_chains_view_own_time(void)       /* OWN: the total less the calls directly inside, never below 0 */
+{
+    struct names *n = chain_names();
+    struct chain_node t[2];
+    t[0] = a_node(a_call(0, 100.0, MS_UNBLOCKED), C, R, 1, 1, 0, 0, 300.0);   /* it timed out; the call inside it ran on */
+    t[1] = a_node(a_call(0.5, 299.5, MS_REPLIED), R, S, 1, 2, 1, 1, 0);
+
+    FILE *f = cap_open();
+    view_chains_tree(f, t, 2, CHAIN_TREE, n, &INFO);
+    char *s = cap_close(f);
+    CHECK_STR(s,
+        "00:39:43.812" "  " "demo_client/1 > demo_relay/1            " "  " "-            " "  " " 100.0ms" "  " "     0us" "  " "unblocked" "  " "  0%\n"
+        "            " "  " "  demo_relay/1 > demo_server/1          " "  " "-            " "  " " 300.0ms" "  " " 300.0ms" "  " "reply    " "  " "300% <\n");
+    free(s);
+
+    f = cap_open();                               /* a call inside went out early: its time still is not OWN */
+    struct chain_node one = a_node(a_call(2.0, 50.0, MS_REPLIED), C, S, 1, 1, 0, 0, 40.0);
+    view_chains_tree(f, &one, 1, CHAIN_TREE, n, &INFO);
+    s = cap_close(f);
+    CHECK_STR(s,
+        "00:39:43.812" "  " "demo_client/1 > demo_server/1           " "  " "-            " "  " "  52.0ms" "  " "  12.0ms" "  " "reply\n");
+    free(s);
+    names_free(n);
+}
+
+static void test_chains_view_late_line(void)      /* a call handed out alone: its own line, and the word why */
+{
+    struct names *n = chain_names();
+    struct chain_node c = a_node(coded(typed(a_call(0.011, 0.030, MS_REPLIED), 0x102, 0), 0, 64), R, S2, 5, 7, 4, 1, 0);
+
+    FILE *f = cap_open();
+    view_chains_tree(f, &c, 1, CHAIN_LATE, n, &INFO);
+    c.call.guess = 1;                             /* depth 1 in its tree, but alone it is not indented */
+    view_chains_tree(f, &c, 1, CHAIN_ORPHAN, n, &INFO);
+    c.call.guess = 0;
+    view_chains_tree(f, &c, 1, CHAIN_EARLY, n, &INFO);
+    char *s = cap_close(f);
+    CHECK_STR(s,
+        "00:39:43.812" "  " "demo_relay/1 > pipe/5                   " "  " "write        " "  " "    41us" "  " "    41us" "  " "ok       " "  " "late\n"
+        "00:39:43.812" "  " "? demo_relay/1 > pipe/5                 " "  " "write        " "  " "    41us" "  " "    41us" "  " "ok       " "  " "orphan\n"
+        "00:39:43.812" "  " "demo_relay/1 > pipe/5                   " "  " "write        " "  " "    41us" "  " "    41us" "  " "ok       " "  " "early\n");
+    free(s);
+    names_free(n);
+}
+
+static void test_chains_view_long_names_keep_the_columns(void)   /* names are cut to fit, thread ids are kept */
+{
+    struct names *n = chain_names();
+    names_set(n, C, "/usr/bin/a_program_with_a_very_long_name_indeed");
+    names_set(n, 1, "/proc/boot/procnto-smp-instr");
+    struct chain_node t[2];
+    t[0] = a_node(a_call(0.3, 9.7, MS_REPLIED), C, 1, 16, 1, 0, 0, 4.0);
+    t[1] = a_node(a_call(0.2, 3.8, MS_REPLIED), 1, S, 1, 2, 1, 1, 0);       /* the short side leaves its room to the long one */
+    t[1].call.ctid = 16;
+
+    FILE *f = cap_open();
+    view_chains_tree(f, t, 2, CHAIN_TREE, n, &INFO);
+    char *s = cap_close(f);
+    CHECK_STR(s,
+        "00:39:43.812" "  " "a_program_with_a/1 > procnto-smp-inst/16" "  " "-            " "  " "  10.0ms" "  " "   6.0ms" "  " "reply    " "  " " 60% <\n"
+        "            " "  " "  procnto-smp-instr/16 > demo_server/1  " "  " "-            " "  " "   4.0ms" "  " "   4.0ms" "  " "reply    " "  " " 40%\n");
+    free(s);
+    names_free(n);
+}
+
+/* ---------------------------------------------------------------- the deadlock alarm */
+
+#define NS_S 1000000000ULL
+
+/* The worked example: the client waits on the relay, the relay on the server, the server on the relay. */
+static void demo_knot(struct ms_open o[3])
+{
+    memset(o, 0, 3 * sizeof(o[0]));
+    o[0].id = 812; o[0].cpid = C; o[0].ctid = 1; o[0].spid = R; o[0].stid = 1; o[0].received = 1; o[0].t_send = 10 * NS_S;
+    o[1].id = 815; o[1].cpid = R; o[1].ctid = 1; o[1].spid = S; o[1].stid = 1; o[1].received = 1; o[1].t_send = 10 * NS_S + 10000000;
+    o[2].id = 816; o[2].cpid = S; o[2].ctid = 1; o[2].spid = R; o[2].stid = 0; o[2].received = 0; o[2].t_send = 10 * NS_S + 60000000;
+    for (int i = 0; i < 3; i++) { o[i].knot = 1; o[i].root_id = 812; }
+}
+
+static void test_alarm_lines(void)                /* the block the lines view and the chains view print */
+{
+    struct names *n = chain_names();
+    struct ms_open o[3];
+    demo_knot(o);
+    struct dl_event ev = { DL_ALARM, o, 3, 3, o[2].t_send, o[2].t_send + 1200000000ULL, 1200000000ULL };
+
+    FILE *f = cap_open();
+    view_alarm_lines(f, &ev, n);
+    char *s = cap_close(f);
+    CHECK_STR(s,
+        "DEADLOCK  3 calls can never end by themselves (blocked for 1.2s)\n"
+        "          demo_client/1 > demo_relay/1  received\n"
+        "          demo_relay/1 > demo_server/1  received\n"
+        "          demo_server/1 > demo_relay    not received: every thread of demo_relay is stuck\n"
+        "          Only a timeout, a signal or the end of a program can end this.\n");
+    free(s);
+
+    f = cap_open();                               /* a knot too big to hand out whole: the count is the real one */
+    ev.n = 2; ev.n_all = 40;
+    view_alarm_lines(f, &ev, n);
+    s = cap_close(f);
+    CHECK(STARTS(s, "DEADLOCK  40 calls can never end by themselves ("));
+    CHECK(strstr(s, "\n          ... and 38 more calls\n") != NULL);
+    CHECK(strstr(s, "demo_server/1 > demo_relay") == NULL);
+    free(s);
+
+    f = cap_open();                               /* a thread that sends to its own process, which has no other thread */
+    o[0].spid = C; o[0].stid = 0; o[0].received = 0;
+    ev.n = 1; ev.n_all = 1;
+    view_alarm_lines(f, &ev, n);
+    s = cap_close(f);
+    CHECK(STARTS(s, "DEADLOCK  1 call can never end by itself (blocked for 1.2s)\n"));
+    CHECK(strstr(s, "not received: every thread of demo_client is stuck\n") != NULL);
+    free(s);
+    names_free(n);
+}
+
+static void test_alarm_over_line(void)
+{
+    struct names *n = chain_names();
+    struct ms_open o[3];
+    demo_knot(o);
+    struct dl_event ev = { DL_OVER, o, 3, 3, o[2].t_send, o[2].t_send + 12340000000ULL, 12340000000ULL };
+    FILE *f = cap_open();
+    view_alarm_lines(f, &ev, n);
+    char *s = cap_close(f);
+    CHECK_STR(s, "DEADLOCK over after 12.3s\n");
+    free(s);
+    names_free(n);
+}
+
+static void test_alarm_json_is_one_object(void)   /* a line with the key "event" is not a call */
+{
+    struct names *n = chain_names();
+    struct ms_open o[3];
+    demo_knot(o);
+    struct dl_event ev = { DL_ALARM, o, 3, 3, o[2].t_send, o[2].t_send + 1200000000ULL, 1200000000ULL };
+
+    FILE *f = cap_open();
+    view_alarm_json(f, &ev, n, &INFO);
+    char *s = cap_close(f);
+    size_t len = strlen(s);
+    CHECK(len > 0 && s[len - 1] == '\n');
+    CHECK(strchr(s, '\n') == s + len - 1);        /* one line */
+    if (len > 0) s[len - 1] = '\0';
+    CHECK(is_json(s));
+    CHECK(STARTS(s, "{\"event\":\"deadlock\",\"t\":\"23:55:20.260\",\"blocked_us\":1200000,\"n\":3,\"calls\":[{\"id\":812,"));
+    CHECK(strstr(s, "{\"id\":815,\"client\":{\"pid\":2600001,\"tid\":1,\"name\":\"demo_relay\"},"
+                    "\"server\":{\"pid\":2441238,\"tid\":1,\"name\":\"demo_server\"},\"received\":true,\"open_us\":1250000}") != NULL);
+    CHECK(strstr(s, "\"server\":{\"pid\":2600001,\"tid\":null,\"name\":\"demo_relay\"},\"received\":false,\"open_us\":1200000}]}") != NULL);
+    free(s);
+
+    f = cap_open();
+    ev.kind = DL_OVER; ev.now_ns = o[2].t_send + 12340000000ULL; ev.lasted_ns = 12340000000ULL;
+    view_alarm_json(f, &ev, n, &INFO);
+    s = cap_close(f);
+    CHECK_STR(s, "{\"event\":\"deadlock_over\",\"t\":\"23:55:31.400\",\"lasted_us\":12340000}\n");
+    free(s);
+
+    /* a call line never has the key "event" */
+    struct ms_call c = a_call(2.0, 50.0, MS_REPLIED);
+    f = cap_open();
+    view_json_call(f, &c, n, &INFO);
+    s = cap_close(f);
+    CHECK(strstr(s, "\"event\"") == NULL);
+    free(s);
+    names_free(n);
+}
+
+/* demo_client waits on demo_server, demo_server on pipe, pipe on demo_server. Each server has one thread. */
+static void feed_a_deadlock(struct tracker *tr)
+{
+    feed(tr, MS_RUNNING, 2673000.0, 0, C, 1, 0);
+    feed(tr, MS_SMSG,    2673000.1, 0, S, 0, 1);
+    feed(tr, MS_BLOCKED, 2673000.2, 0, C, 1, 0);
+    feed(tr, MS_RUNNING, 2673000.3, 0, S, 1, 0);
+    feed(tr, MS_RMSG,    2673000.4, 0, S, 0, 1);                  /* demo_server/1 holds the client's message */
+    feed(tr, MS_SMSG,    2673001.0, 0, S2, 0, 2);
+    feed(tr, MS_BLOCKED, 2673001.1, 0, S, 1, 0);
+    feed(tr, MS_RUNNING, 2673001.2, 0, S2, 1, 0);
+    feed(tr, MS_RMSG,    2673001.3, 0, S2, 0, 2);                 /* pipe/1 holds demo_server's */
+    feed(tr, MS_SMSG,    2673002.0, 0, S, 0, 3);                  /* and sends to demo_server, whose one thread is blocked */
+    feed(tr, MS_BLOCKED, 2673002.1, 0, S2, 1, 0);
+}
+
+static void look(struct deadlock *d, struct tracker *tr)
+{
+    struct ms_open o[8];
+    size_t k = tracker_open(tr, o, 8);
+    deadlock_check(d, o, k < 8 ? k : 8, tracker_now(tr));
+}
+
+static void test_table_shows_a_deadlock(void)
+{
+    struct names *n = demo_names();
+    struct stats *st = stats_new();
+    struct tracker *tr = tracker_new(NULL, NULL);
+    struct deadlock *d = deadlock_new(NULL, NULL);
+    struct filter f = { SELF, LOGGER, 0, NULL, 0 };
+    struct view_table v = { st, tr, n, &INFO, &f, d, 0 };
+
+    feed_a_deadlock(tr);
+    look(d, tr);
+    FILE *o = cap_open();
+    view_table_draw(o, &v, 20, 0);
+    char *s = cap_close(o);
+    CHECK(strstr(s, "DEADLOCK") == NULL);         /* seen, but not for a second yet */
+    free(s);
+
+    feed(tr, MS_RUNNING, 2674502.0, 1, SELF, 1, 0);               /* "now" is 1.5 s after the last call was sent */
+    look(d, tr);
+    CHECK_EQ(deadlock_active(d), 1);
+    o = cap_open();
+    view_table_draw(o, &v, 20, 0);
+    s = cap_close(o);
+    char *l2 = strchr(s, '\n');
+    CHECK(STARTS(s, "msgscope  QNX 8.0.0 x86pc  pairs 3  "));
+    CHECK(l2 != NULL && STARTS(l2 + 1, "DEADLOCK  demo_client/1 > demo_server/1 > pipe/1 > demo_server  (1.5s)\nCLIENT "));
+    CHECK(strstr(s, "\ndemo_client ") != NULL && strstr(s, "\npipe ") != NULL);   /* the rows are still there */
+    free(s);
+
+    v.width = 40;                                 /* a narrow screen: the line is cut, the rest is not */
+    o = cap_open();
+    view_table_draw(o, &v, 20, 0);
+    s = cap_close(o);
+    CHECK(strstr(s, "\nDEADLOCK  demo_client/1 > demo_server/1 \nCLIENT ") != NULL);
+    free(s);
+    deadlock_free(d); tracker_free(tr); stats_free(st); names_free(n);
+}
+
+static void test_table_without_a_deadlock_is_unchanged(void)   /* no line, with a deadlock part or without one */
+{
+    struct names *n = demo_names();
+    struct stats *st = stats_new();
+    struct tracker *tr = tracker_new(NULL, NULL);
+    struct deadlock *d = deadlock_new(NULL, NULL);
+    struct filter f = { SELF, LOGGER, 0, NULL, 0 };
+    struct ms_call a = a_call(2, 48, MS_REPLIED);
+    stats_add(st, "demo_client", "demo_server", &a);
+    feed(tr, MS_RUNNING, 2674774, 0, C, 1, 0);
+    feed(tr, MS_SMSG, 2674774, 0, S, 0, 1);                       /* one call open: blocked, not stuck */
+    feed(tr, MS_RUNNING, 2674812, 0, S, 1, 0);
+    look(d, tr);
+
+    struct view_table plain = { st, tr, n, &INFO, &f, NULL, 0 };
+    FILE *o = cap_open();
+    view_table_draw(o, &plain, 20, 0);
+    char *before = cap_close(o);
+
+    struct view_table with = { st, tr, n, &INFO, &f, d, 80 };
+    o = cap_open();
+    view_table_draw(o, &with, 20, 0);
+    char *after = cap_close(o);
+    CHECK_STR(after, before);
+    CHECK(strstr(after, "DEADLOCK") == NULL);
+    CHECK(strstr(after, "  1 (38.0ms)\n") != NULL);
+    free(before); free(after);
+    deadlock_free(d); tracker_free(tr); stats_free(st); names_free(n);
 }
 
 /* ---------------------------------------------------------------- the tick thread */
@@ -703,6 +1073,17 @@ int main(void)
     RUN(test_stats_open_call_ranks_by_its_age);
     RUN(test_table_view);
     RUN(test_table_view_before_the_header);
+    RUN(test_chains_view_tree);
+    RUN(test_chains_view_guess_mark);
+    RUN(test_chains_view_handed_parent_marks_its_calls);
+    RUN(test_chains_view_own_time);
+    RUN(test_chains_view_late_line);
+    RUN(test_chains_view_long_names_keep_the_columns);
+    RUN(test_alarm_lines);
+    RUN(test_alarm_over_line);
+    RUN(test_alarm_json_is_one_object);
+    RUN(test_table_shows_a_deadlock);
+    RUN(test_table_without_a_deadlock_is_unchanged);
     RUN(test_tick_runs_and_respects_the_lock);
     return T_DONE("test_views");
 }

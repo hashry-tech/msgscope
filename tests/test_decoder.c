@@ -655,6 +655,252 @@ static void test_fixture_gaps_reach_the_tracker(void)   /* t4 */
     run_done(&r);
 }
 
+/* A call's id, its parent and its top call are the same however the bytes arrive. */
+struct idrun { struct tracker *tr; uint64_t sum, n, linked, last_id; int bad; };
+
+static void idrun_call(const struct ms_call *c, void *user)
+{
+    struct idrun *r = user;
+    r->n++;
+    if (c->parent_id != 0) r->linked++;
+    if (c->id == 0 || c->root_id == 0 || c->parent_id >= c->id || c->root_id > c->id) r->bad++;   /* a parent began before its child */
+    if ((c->parent_id == 0) != (c->root_id == c->id)) r->bad++;
+    if (c->id > r->last_id) r->last_id = c->id;
+    r->sum = r->sum * 1099511628211ULL + c->id * 3 + c->parent_id * 5 + c->root_id * 7
+           + (uint64_t)c->depth * 11 + (uint64_t)c->guess * 13 + (uint64_t)c->handed * 17 + (uint64_t)c->root_open * 19;
+}
+
+static void idrun_event(const struct ms_event *ev, void *user) { tracker_feed(((struct idrun *)user)->tr, ev); }
+
+static void idrun_file(struct idrun *r, const char *path, size_t chunk)
+{
+    size_t len;
+    unsigned char *data = load(path, &len);
+    memset(r, 0, sizeof(*r));
+    r->tr = tracker_new(idrun_call, r);
+    struct decoder *d = decoder_new(idrun_event, r);
+    int rc = data != NULL ? 0 : -1;
+    for (size_t off = 0; off < len && rc == 0; off += chunk)
+        rc = decoder_feed(d, data + off, len - off < chunk ? len - off : chunk);
+    if (rc == 0) decoder_finish(d);
+    tracker_flush(r->tr);
+    decoder_free(d);
+    tracker_free(r->tr);
+    free(data);
+}
+
+static void test_ids_are_the_same_on_replay(void)
+{
+    struct idrun big, small;
+    idrun_file(&big, "tests/fixtures/t9a.kev", 65536);
+    idrun_file(&small, "tests/fixtures/t9a.kev", 4096);
+    CHECK_EQ(big.n, 467);                         /* the calls of t9a, as before */
+    CHECK_EQ(small.n, 467);
+    CHECK_EQ(big.bad, 0);
+    CHECK(big.last_id >= 467);                    /* every call got a number */
+    CHECK(big.sum == small.sum);
+    CHECK_EQ(big.linked, small.linked);
+}
+
+#define THREADS_AT_START_T9A 121L
+
+/* The threads a trace starts with, and knots, on recorded traces. */
+struct thrun { struct tracker *tr; long at_first_msg; unsigned long long events, looks, knots; size_t most_open; };
+
+static void thrun_event(const struct ms_event *ev, void *user)
+{
+    struct thrun *r = user;
+    if (r->at_first_msg < 0 && (ev->type == MS_SMSG || ev->type == MS_RMSG || ev->type == MS_REPLY || ev->type == MS_ERROR))
+        r->at_first_msg = (long)tracker_threads(r->tr, 0);
+    tracker_feed(r->tr, ev);
+    if (++r->events % 200 == 0) {                 /* a look at "blocked now", as the views take it */
+        struct ms_open o[256];
+        size_t n = tracker_open(r->tr, o, 256);
+        if (n > r->most_open) r->most_open = n;
+        r->looks++;
+        for (size_t i = 0; i < n && i < 256; i++) if (o[i].knot != 0) r->knots++;
+    }
+}
+
+static void thrun_file(struct thrun *r, const char *path)
+{
+    size_t len;
+    unsigned char *data = load(path, &len);
+    memset(r, 0, sizeof(*r));
+    r->at_first_msg = -1;
+    r->tr = tracker_new(NULL, NULL);
+    struct decoder *d = decoder_new(thrun_event, r);
+    if (data != NULL && decoder_feed(d, data, len) == 0) decoder_finish(d);
+    decoder_free(d);
+    tracker_free(r->tr);
+    free(data);
+}
+
+static void test_threads_are_listed_at_the_start(void)     /* a trace begins with the threads that exist */
+{
+    struct thrun r;
+    thrun_file(&r, "tests/fixtures/t9a.kev");
+    CHECK_EQ(r.at_first_msg, THREADS_AT_START_T9A);
+}
+
+static void test_no_knot_in_the_recorded_traces(void)      /* no trace here holds a deadlock, so none may be seen */
+{
+    static const char *const files[] = { "t3a", "t3c", "t3d", "t3e", "t3f", "t4", "t9a", "t9b", "t9c", "t9d", "t15a" };
+    unsigned long long looks = 0;
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        char path[64];
+        struct thrun r;
+        snprintf(path, sizeof(path), "tests/fixtures/%s.kev", files[i]);
+        thrun_file(&r, path);
+        if (r.knots != 0) printf("    %s: %llu calls in a knot\n", files[i], r.knots);
+        CHECK_EQ(r.knots, 0);
+        CHECK(r.most_open > 0);                   /* the looks did see blocked calls */
+        looks += r.looks;
+    }
+    CHECK(looks > 500);
+}
+
+/* ---------------------------------------------------------------- a chain and a deadlock, as recorded */
+
+/* t15a and t15b: demo_client calls demo_relay, which calls demo_server. Keeps the calls
+ * between demo programs, and looks for knots as msgscope does. */
+struct chrun {
+    struct tracker *tr;
+    struct names   *names;
+    struct ms_call  call[16];           /* calls where both sides are demo programs, as handed out */
+    char            who[16][2][16];     /* their names then: client, server */
+    int             n;
+    unsigned long long events, knot_looks;
+    size_t          knot_size;          /* calls in the knot, at the last look that saw one */
+    size_t          knot_threads;       /* live threads of the servers in it, then */
+    uint64_t        knot_first_ns, knot_last_ns;
+};
+
+static int is_demo(const struct names *nm, int pid)
+{
+    const char *n = names_get(nm, pid);
+    return n != NULL && strncmp(n, "demo_", 5) == 0;
+}
+
+static void chrun_call(const struct ms_call *c, void *user)
+{
+    struct chrun *r = user;
+    if (!is_demo(r->names, c->cpid) || !is_demo(r->names, c->spid)) return;
+    if (r->n < 16) {
+        r->call[r->n] = *c;
+        snprintf(r->who[r->n][0], 16, "%s", names_get(r->names, c->cpid));
+        snprintf(r->who[r->n][1], 16, "%s", names_get(r->names, c->spid));
+    }
+    r->n++;
+}
+
+static void chrun_event(const struct ms_event *ev, void *user)
+{
+    struct chrun *r = user;
+    names_feed(r->names, ev);
+    tracker_feed(r->tr, ev);
+    if (++r->events % 200 != 0) return;
+    struct ms_open o[256];
+    size_t n = tracker_open(r->tr, o, 256), in_knot = 0, threads = 0;
+    for (size_t i = 0; i < n && i < 256; i++) {
+        if (o[i].knot == 0) continue;
+        in_knot++;
+        if (o[i].received) threads += tracker_threads(r->tr, o[i].spid);
+    }
+    if (in_knot == 0) return;
+    if (r->knot_looks++ == 0) r->knot_first_ns = ev->t_ns;
+    r->knot_last_ns = ev->t_ns;
+    r->knot_size = in_knot;
+    r->knot_threads = threads;
+}
+
+static void chrun_file(struct chrun *r, const char *path)
+{
+    size_t len;
+    unsigned char *data = load(path, &len);
+    memset(r, 0, sizeof(*r));
+    r->names = names_new();
+    r->tr = tracker_new(chrun_call, r);
+    struct decoder *d = decoder_new(chrun_event, r);
+    if (data != NULL && decoder_feed(d, data, len) == 0) decoder_finish(d);
+    tracker_flush(r->tr);
+    decoder_free(d);
+    free(data);
+}
+
+static void chrun_done(struct chrun *r) { tracker_free(r->tr); names_free(r->names); }
+
+static void test_fixture_chain_through_a_relay(void)   /* t15a: demo_server --work-ms 50, demo_relay --work-ms 10, 5 calls */
+{
+    static const double printed[5] = { 63.2, 66.1, 64.0, 65.5, 66.1 };   /* what demo_client printed, in ms */
+    struct chrun r;
+    chrun_file(&r, "tests/fixtures/t15a.kev");
+    CHECK_EQ(r.n, 10);
+    for (int i = 0; i < 5 && r.n == 10; i++) {
+        const struct ms_call *in = &r.call[2 * i], *top = &r.call[2 * i + 1];   /* the call inside ends first */
+        CHECK_STR(r.who[2 * i][0], "demo_relay");
+        CHECK_STR(r.who[2 * i][1], "demo_server");
+        CHECK_STR(r.who[2 * i + 1][0], "demo_client");
+        CHECK_STR(r.who[2 * i + 1][1], "demo_relay");
+
+        CHECK_EQ(top->parent_id, 0);              /* the client's call is a top call */
+        CHECK_EQ(top->root_id, top->id);
+        CHECK_EQ(top->depth, 0);
+        CHECK_EQ(top->handed, 0);                 /* the relay's thread answered it itself */
+        CHECK_EQ(in->parent_id, top->id);         /* and the relay's call was made inside it */
+        CHECK_EQ(in->root_id, top->id);
+        CHECK_EQ(in->depth, 1);
+        CHECK_EQ(in->guess, 0);                   /* one thread, one message: a sure link */
+        CHECK_EQ(in->root_open, 1);
+
+        CHECK_NEAR(ms_between(top->t_send, top->t_end), printed[i], 0.3);
+        CHECK(in->t_send >= top->t_recv && in->t_end <= top->t_end);
+        double own = ms_between(top->t_send, top->t_end) - ms_between(in->t_send, in->t_end);
+        CHECK_NEAR(own, 11.2, 1.0);               /* --work-ms 10 in the relay, and a tick of the target's clock */
+        CHECK(in->has_type && in->mtype == 0x200 && in->has_code && in->err == 0);
+    }
+    CHECK_EQ(r.knot_looks, 0);                    /* a chain is not a deadlock */
+    chrun_done(&r);
+}
+
+static void test_fixture_deadlock(void)          /* t15b: demo_server --call-back, 1 call; the server is slain 5 s later */
+{
+    struct chrun r;
+    chrun_file(&r, "tests/fixtures/t15b.kev");
+
+    /* While it lasted: three calls, and every thread of both servers in it. */
+    CHECK(r.knot_looks > 10);
+    CHECK_EQ(r.knot_size, 3);
+    CHECK_EQ(r.knot_threads, 2);                  /* demo_relay and demo_server have one thread each: `pidin` said so */
+    CHECK_NEAR(ms_between(r.knot_first_ns, r.knot_last_ns), 4950.0, 150.0);
+
+    /* When the server was slain, the three calls ended, the innermost first. */
+    CHECK_EQ(r.n, 3);
+    if (r.n == 3) {
+        const struct ms_call *back = &r.call[0], *mid = &r.call[1], *top = &r.call[2];
+        CHECK_STR(r.who[0][0], "demo_server");    /* the call back to the relay, which nobody could take */
+        CHECK_STR(r.who[0][1], "demo_relay");
+        CHECK_EQ(back->t_recv, 0);
+        CHECK_EQ(back->result, MS_UNBLOCKED);
+        CHECK_EQ(back->err, 39);                  /* what the kernel logs for the send of a thread a signal ended */
+        CHECK_STR(r.who[1][0], "demo_relay");
+        CHECK_EQ(mid->result, MS_UNBLOCKED);
+        CHECK_EQ(mid->err, 3);                    /* ESRCH: the server is gone */
+        CHECK_STR(r.who[2][0], "demo_client");
+        CHECK_EQ(top->result, MS_STATUS);         /* the relay passed the error on with MsgError() */
+        CHECK_EQ(top->err, 3);
+
+        CHECK_EQ(top->parent_id, 0);              /* one chain, three deep */
+        CHECK_EQ(mid->parent_id, top->id);
+        CHECK_EQ(back->parent_id, mid->id);
+        CHECK_EQ(back->root_id, top->id);
+        CHECK_EQ(back->depth, 2);
+        CHECK_EQ(back->guess, 0);
+        CHECK_NEAR(ms_between(top->t_send, top->t_end), 5009.1, 0.3);   /* the client printed 5009.1 ms */
+    }
+    chrun_done(&r);
+}
+
 int main(void)
 {
     RUN(test_decoder_header);
@@ -684,5 +930,10 @@ int main(void)
     RUN(test_fixture_spawn_from_a_pipeline);
     RUN(test_fixture_types_every_result_is_known);
     RUN(test_fixture_gaps_reach_the_tracker);
+    RUN(test_ids_are_the_same_on_replay);
+    RUN(test_threads_are_listed_at_the_start);
+    RUN(test_no_knot_in_the_recorded_traces);
+    RUN(test_fixture_chain_through_a_relay);
+    RUN(test_fixture_deadlock);
     return T_DONE("test_decoder");
 }

@@ -62,14 +62,33 @@ enum ms_result { MS_REPLIED, MS_STATUS, MS_UNBLOCKED };
  *           got, or 0 when the call worked; status is then the value returned
  * result    how the call ended as the server's side shows it. It is set with
  *           or without has_code.
+ *
+ * A call may be made inside another: a server thread that holds a client's
+ * message (received, not answered) sends a message of its own.
+ *
+ * id         the call's number in this run, from 1, in the order calls began
+ * parent_id  the call it was made inside; 0 when it was made inside none
+ * root_id    the top call of its chain; its own id when it has no parent
+ * depth      0 for a top call, 1 for a call inside it, and so on
+ * guess      the parent is not sure: the server thread held more than one
+ *            message, or its process is known not to work one message per thread
+ * handed     another thread answered this call than the one that received it.
+ *            The calls made inside it are then guesses too, whatever they say.
+ * root_open  the top call was still open when this one ended. Always 0 for a
+ *            top call.
  */
 struct ms_call { int cpid, ctid, spid, stid; uint64_t t_send, t_recv, t_end;
                  enum ms_result result;
                  int has_type; unsigned mtype, msub;
-                 int has_code, err; int64_t status; };
+                 int has_code, err; int64_t status;
+                 uint64_t id, parent_id, root_id;
+                 int depth, guess, handed, root_open; };
 
-/* A call that is open right now, for the "blocked now" column. */
-struct ms_open { int cpid, ctid, spid, stid; uint64_t t_send, t_recv; int received; };
+/* A call that is open right now, for the "blocked now" column. id, parent_id
+ * and root_id are as in ms_call. knot is the number of the deadlock the call
+ * is in, from 1, or 0 when it is in none. */
+struct ms_open { int cpid, ctid, spid, stid; uint64_t t_send, t_recv; int received;
+                 uint64_t id, parent_id, root_id; int knot; };
 
 /*
  * calls    finished calls handed out
@@ -99,6 +118,15 @@ struct tracker *tracker_new(ms_call_cb cb, void *user);
 void            tracker_free(struct tracker *tr);
 void            tracker_feed(struct tracker *tr, const struct ms_event *ev);
 const struct ms_counts *tracker_counts(const struct tracker *tr);
+
+/* Is the call with this id still open? No once it was handed out, and no
+ * when it was dropped without being handed out (events were missing). */
+int             tracker_has(const struct tracker *tr, uint64_t id);
+
+/* How many live threads of this process the tracker knows. A thread is known
+ * from its first thread event of any kind until it is dead. With pid 0: the
+ * threads of all processes. */
+size_t          tracker_threads(const struct tracker *tr, int pid);
 
 /* The time of the newest event fed so far: "now" on the trace clock. */
 uint64_t        tracker_now(const struct tracker *tr);

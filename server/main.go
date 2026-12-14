@@ -29,12 +29,13 @@ type Config struct {
 	KeepCalls     time.Duration // single calls older than this are deleted
 	LateAfter     time.Duration // a device that has not sent for this long is "late"
 	OfflineAfter  time.Duration // ... and for this long, "offline"
+	NoMCP         bool          // --no-mcp: the address for AI assistants is off
 }
 
 const usage = `msgscope-server: one page for many devices that run msgscope --push
 
 usage: msgscope-server [--listen ADDR] [--data FILE] [--keep-summaries AGE] [--keep-calls AGE]
-                       [--late-after AGE] [--offline-after AGE]
+                       [--late-after AGE] [--offline-after AGE] [--no-mcp]
 
   --listen ADDR          where to listen. Without it: :8080, on every address of this machine
   --data FILE            the data file. Without it: msgscope.db, in the folder it is started in
@@ -42,9 +43,12 @@ usage: msgscope-server [--listen ADDR] [--data FILE] [--keep-summaries AGE] [--k
   --keep-calls AGE       delete single calls older than this. Without it: 7d
   --late-after AGE       a device that has not sent for this long is shown as late. Without it: 30s
   --offline-after AGE    ... and as offline after this long. Without it: 5m
+  --no-mcp               turn off /mcp, the address where an AI assistant can read the data
 
 An AGE is a number and a unit: 30d, 36h, 90m, 45s.
 There is no login and no encryption: anyone who can reach the port can read and send.
+/mcp speaks the Model Context Protocol. An assistant that is given the address can list devices,
+slow calls with their chains, and deadlocks. It can only read: nothing there changes anything.
 `
 
 // parseAge reads "30d", "36h", "90m", "45s", or several in a row: "1d12h".
@@ -94,6 +98,7 @@ func parseFlags(args []string) (Config, error) {
 	fs.StringVar(&keepCalls, "keep-calls", "7d", "")
 	fs.StringVar(&late, "late-after", "30s", "")
 	fs.StringVar(&offline, "offline-after", "5m", "")
+	fs.BoolVar(&cfg.NoMCP, "no-mcp", false, "")
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
@@ -160,6 +165,11 @@ func main() {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	log.Printf("listening on %s, data in %s", ln.Addr(), cfg.Data)
 	log.Printf("devices send to http://<this machine>:%s    the page: http://localhost:%s/", port, port)
+	if cfg.NoMCP {
+		log.Printf("AI assistants: off (--no-mcp)")
+	} else {
+		log.Printf("AI assistants: http://<this machine>:%s/mcp (read-only)", port)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) // Ctrl+C ends it cleanly
 	defer stop()

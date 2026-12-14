@@ -11,12 +11,13 @@ const char *args_usage(void)
     return
         "msgscope: watch QNX message passing live\n"
         "\n"
-        "usage: msgscope [--table | --json] [--pid N] [--name TEXT] [--min-us N] [--read FILE] [--no-types]\n"
+        "usage: msgscope [--table | --json | --chains] [--pid N] [--name TEXT] [--min-us N] [--read FILE] [--no-types]\n"
         "                [--push URL [--device NAME] [--push-every S] [--push-slow-ms N]] [--quiet]\n"
         "\n"
         "  (no flag)      one line per finished call\n"
         "  --table        a live table: one row per pair of programs, redrawn every second\n"
         "  --json         one JSON object per finished call\n"
+        "  --chains       one tree per top call: the calls made inside it, and where the time went\n"
         "  --pid N        only calls to or from process N\n"
         "  --name TEXT    only calls where a program's name contains TEXT\n"
         "  --min-us N     only calls that took at least N microseconds\n"
@@ -35,6 +36,7 @@ const char *args_usage(void)
         "It also asks the kernel to log the entry and exit of every MsgSend: that gives the TYPE\n"
         "column and the real RESULT, for about 10% more trace data. --no-types leaves that out.\n"
         "With no filter the lines view prints every call on the system. Start with --table or --name.\n"
+        "Calls that block each other for good are reported as a DEADLOCK, in every view.\n"
         "--pid, --name and --min-us only narrow what is printed here. The server gets every call's summary.\n";
 }
 
@@ -51,7 +53,7 @@ static int number(const char *text, long long least, long long *out)
 
 int args_parse(int argc, char **argv, struct ms_args *out, char *err, size_t errmax)
 {
-    int table = 0, json = 0;
+    int table = 0, json = 0, chains = 0;
     const char *needs_push = NULL;        /* a flag that only means something with --push */
 
     memset(out, 0, sizeof(*out));
@@ -76,6 +78,8 @@ int args_parse(int argc, char **argv, struct ms_args *out, char *err, size_t err
             table = 1;
         } else if (strcmp(flag, "--json") == 0) {
             json = 1;
+        } else if (strcmp(flag, "--chains") == 0) {
+            chains = 1;
         } else if (strcmp(flag, "--help") == 0 || strcmp(flag, "-h") == 0) {
             out->help = 1;
         } else if (strcmp(flag, "--no-types") == 0) {
@@ -125,9 +129,14 @@ int args_parse(int argc, char **argv, struct ms_args *out, char *err, size_t err
             return -1;
         }
     }
-    if (table && json) { snprintf(err, errmax, "--table and --json cannot be used together"); return -1; }
-    if (out->quiet && (table || json)) {
-        snprintf(err, errmax, "--quiet prints no calls: it cannot be used with %s", table ? "--table" : "--json");
+    if (table + json + chains > 1) {                  /* one view at a time */
+        snprintf(err, errmax, "%s and %s cannot be used together",
+                 table ? "--table" : "--json", chains ? "--chains" : "--json");
+        return -1;
+    }
+    if (out->quiet && (table || json || chains)) {
+        snprintf(err, errmax, "--quiet prints no calls: it cannot be used with %s",
+                 table ? "--table" : json ? "--json" : "--chains");
         return -1;
     }
     if (needs_push != NULL && out->push_url == NULL) {
@@ -136,6 +145,7 @@ int args_parse(int argc, char **argv, struct ms_args *out, char *err, size_t err
     }
     if (table) out->view = VIEW_TABLE;
     if (json)  out->view = VIEW_JSON;
+    if (chains) out->view = VIEW_CHAINS;
     return 0;
 }
 

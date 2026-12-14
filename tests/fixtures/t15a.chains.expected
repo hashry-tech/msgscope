@@ -1,0 +1,58 @@
+TIME          CALL                                      TYPE              TOTAL       OWN  RESULT
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      sys_conf            2us       2us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      sys_conf            1us       1us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      mem_map             7us       7us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      combine             3us       3us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      combine             1us       1us  ENOENT
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      combine             5us       5us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/14      read                1us       1us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/15      read               89us      89us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/15      read                1us       1us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/15      mem_map             3us       3us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/15      mem_map             6us       6us  ok
+20:11:47.970  demo_client/1 > procnto-smp-instr/15      mem_map             9us       9us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map             9us       9us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map            42us      42us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      read                3us       3us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      close               2us       2us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map            27us      27us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      combine             5us       5us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/14      combine             6us       6us  ENOENT
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      combine             4us       4us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      read                1us       1us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      read                1us       1us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      read                1us       1us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map             2us       2us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map             4us       4us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map             4us       4us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_map            40us      40us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      read                3us       3us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      close               2us       2us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      sys_conf            3us       3us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_ctrl           36us      36us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_ctrl           12us      12us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_ctrl           10us      10us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_ctrl            3us       3us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      mem_ctrl            1us       1us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      open                4us       4us  ok
+20:11:47.971  demo_client/1 > procnto-smp-instr/15      open                3us       3us  ok
+20:11:48.035  demo_client/1 > demo_relay/1              0x200            63.2ms    11.3ms  ok          18%
+                demo_relay/1 > demo_server/1            0x200            51.9ms    51.9ms  ok          82% <
+20:11:48.035  demo_client/1 > pipe/6                    devctl             29us      29us  ENOSYS
+20:11:48.035  demo_client/1 > pipe/6                    write              15us      15us  ok
+20:11:48.205  demo_client/1 > demo_relay/1              0x200            66.1ms    11.5ms  ok          17%
+                demo_relay/1 > demo_server/1            0x200            54.6ms    54.6ms  ok          83% <
+20:11:48.205  demo_client/1 > pipe/6                    write              67us      67us  ok
+20:11:48.372  demo_client/1 > demo_relay/1              0x200            64.0ms    11.0ms  ok          17%
+                demo_relay/1 > demo_server/1            0x200            53.0ms    53.0ms  ok          83% <
+20:11:48.372  demo_client/1 > pipe/6                    write              67us      67us  ok
+20:11:48.547  demo_client/1 > demo_relay/1              0x200            65.5ms    10.8ms  ok          16%
+                demo_relay/1 > demo_server/1            0x200            54.7ms    54.7ms  ok          84% <
+20:11:48.547  demo_client/1 > pipe/6                    write              73us      73us  ok
+20:11:48.722  demo_client/1 > demo_relay/1              0x200            66.1ms    10.9ms  ok          17%
+                demo_relay/1 > demo_server/1            0x200            55.1ms    55.1ms  ok          83% <
+20:11:48.722  demo_client/1 > pipe/6                    write              71us      71us  ok
+20:11:48.832  demo_client/1 > pipe/6                    close              21us      21us  ok
+20:11:48.832  demo_client/1 > pipe/5                    close               5us       5us  ok
+20:11:48.832  demo_client/1 > pipe/3                    close              12us      12us  ok
+20:11:48.832  demo_client/1 > procnto-smp-instr/15      mem_ctrl          139us     139us  ok

@@ -86,7 +86,13 @@
 	<div class="tile"><dt>Online</dt><dd>{count(sum.online)}</dd></div>
 	<div class="tile"><dt>Late or offline</dt><dd>{count(sum.away)}</dd></div>
 	<div class="tile"><dt>Calls per second</dt><dd>{rate(sum.callsPerS)}</dd></div>
-	<div class="tile"><dt>Blocked now</dt><dd class={{ bad: sum.stuck > 0 }}>{count(sum.blocked)}</dd></div>
+	<div class="tile">
+		<dt>Blocked now</dt>
+		<dd class={{ bad: sum.stuck > 0 }}>
+			{count(sum.blocked)}
+			{#if sum.deadlocked > 0}<small>{sum.deadlocked === 1 ? '1 device with a deadlock' : `${count(sum.deadlocked)} devices with a deadlock`}</small>{/if}
+		</dd>
+	</div>
 </dl>
 
 <h2 id="devices">Devices</h2>
@@ -134,6 +140,7 @@
 						</td>
 						<td class={['n', { bad: stuck(d) }]}>
 							{count(d.blocked_now)}{#if d.blocked_now > 0}&nbsp;({age(d.oldest_blocked_us)}){/if}
+							{#if (d.deadlocked ?? 0) > 0}<span class="pill">deadlock</span>{/if}
 						</td>
 						<td class={{ warn: d.state === 'late' }}>{ago(now - d.last_seen_ms)}</td>
 						<td class="warn">{warnings(d).join(' · ')}</td>

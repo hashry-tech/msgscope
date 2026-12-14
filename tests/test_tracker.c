@@ -1342,6 +1342,717 @@ static void test_pid_reuse(void)
     fx_done(&f);
 }
 
+/* ---------------------------------------------------------------- calls made inside calls
+ *
+ * A server thread that holds a client's message
+ * (received, not answered) and sends a message of its own makes a call
+ * "inside" the client's call. The model is docs/models/Chains.tla.
+ */
+
+/* Thread cpid/ctid, on cpu, sends to spid. Thread stid of spid receives. Ends reply-blocked. */
+static void hop(struct fx *f, double t, int cpu, int cpid, int ctid, int spid, int stid, int64_t rcvid)
+{
+    running(f, t, cpu, cpid, ctid);
+    smsg(f, t + 0.1, cpu, rcvid, spid);
+    blocked(f, t + 0.2, cpid, ctid);
+    running(f, t + 0.3, cpu, spid, stid);
+    rmsg(f, t + 0.4, cpu, rcvid, spid);
+}
+
+/* Thread stid of spid, on cpu, answers the call of cpid/ctid. */
+static void answer(struct fx *f, double t, int cpu, int spid, int stid, int cpid, int ctid)
+{
+    running(f, t, cpu, spid, stid);
+    reply(f, t + 0.1, cpu, cpid, ctid);
+    ready(f, t + 0.2, cpid, ctid);
+}
+
+/* The open call of this client thread, or NULL. */
+static const struct ms_open *open_of(struct fx *f, struct ms_open *o, size_t max, int cpid, int ctid)
+{
+    size_t n = tracker_open(f->tr, o, max);
+    for (size_t i = 0; i < n && i < max; i++)
+        if (o[i].cpid == cpid && o[i].ctid == ctid) return &o[i];
+    return NULL;
+}
+
+static void test_call_has_an_id(void)
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    answer(&f, 10.0, 0, S, 1, C, 1);
+
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].id, 1);
+    CHECK_EQ(f.call[0].parent_id, 0);             /* made inside no other call */
+    CHECK_EQ(f.call[0].root_id, 1);               /* so it is its own top call */
+    CHECK_EQ(f.call[0].depth, 0);
+    CHECK_EQ(f.call[0].guess, 0);
+    CHECK_EQ(f.call[0].handed, 0);
+    CHECK_EQ(f.call[0].root_open, 0);
+    fx_done(&f);
+}
+
+static void test_ids_count_up_in_start_order(void)     /* by when a call began, not by when it ended */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    hop(&f, 1.0, 1, C2, 1, S2, 1, 2);
+    answer(&f, 10.0, 1, S2, 1, C2, 1);            /* the second call ends first */
+    answer(&f, 11.0, 0, S, 1, C, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[0].cpid, C2);
+    CHECK_EQ(f.call[0].id, 2);
+    CHECK_EQ(f.call[1].cpid, C);
+    CHECK_EQ(f.call[1].id, 1);
+
+    gap(&f, 20.0, 5);                             /* dropped events do not send the counter back */
+    hop(&f, 30.0, 0, C, 1, S, 1, 3);
+    answer(&f, 40.0, 0, S, 1, C, 1);
+    CHECK_EQ(f.n, 3);
+    CHECK_EQ(f.call[2].id, 3);
+    fx_done(&f);
+}
+
+static void test_id_is_kept_from_entry_to_send(void)   /* a call begins at the entry of MsgSend when the kernel logs it */
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[4];
+    typed_send_and_receive(&f, 0.0, 1, C, S, 7, T_WRITE, 0);
+    const struct ms_open *mine = open_of(&f, o, 4, C, 1);
+    CHECK(mine != NULL);
+    if (mine != NULL) CHECK_EQ(mine->id, 1);       /* the entry and the send are one call: one id */
+    reply(&f, 53.0, 1, C, 1);
+    wake_and_exit(&f, 53.1, 0, C, 0, 64);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].id, 1);
+
+    running(&f, 60.0, 0, C2, 1);
+    ksend(&f, 60.1, 0, T_WRITE, 0);               /* entered MsgSend on a bad connection id... */
+    kexit(&f, 60.2, 0, EBADF_, 0);                /* ...and left with nothing sent: not a call, but number 2 is used up */
+    CHECK_EQ(f.n, 1);
+
+    hop(&f, 70.0, 0, C, 1, S, 1, 8);
+    answer(&f, 80.0, 0, S, 1, C, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].id, 3);
+    fx_done(&f);
+}
+
+static void test_link_one_held(void)              /* claim NeverSureRight */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* the client's call: id 1. S/1 holds its message */
+    hop(&f, 5.0, 0, S, 1, S2, 1, 2);              /* S/1 sends before it answers: id 2, inside call 1 */
+    answer(&f, 55.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].cpid, S);
+    CHECK_EQ(f.call[0].id, 2);
+    CHECK_EQ(f.call[0].parent_id, 1);
+    CHECK_EQ(f.call[0].root_id, 1);
+    CHECK_EQ(f.call[0].depth, 1);
+    CHECK_EQ(f.call[0].guess, 0);                 /* S/1 held exactly one message */
+    answer(&f, 60.0, 0, S, 1, C, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].id, 1);
+    CHECK_EQ(f.call[1].parent_id, 0);
+    CHECK_EQ(f.call[1].handed, 0);                /* the thread that received also answered */
+
+    /* The next client. S/1 holds one message again, and its new call belongs to that one. */
+    hop(&f, 70.0, 0, C2, 1, S, 1, 3);             /* id 3 */
+    hop(&f, 75.0, 0, S, 1, S2, 1, 4);             /* id 4 */
+    answer(&f, 80.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 3);
+    CHECK_EQ(f.call[2].id, 4);
+    CHECK_EQ(f.call[2].parent_id, 3);
+    CHECK_EQ(f.call[2].root_id, 3);
+    CHECK_EQ(f.call[2].guess, 0);
+    fx_done(&f);
+}
+
+static void test_link_none_held(void)             /* edge cases: no message held, and another thread than the receiver */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, S, 1, S2, 1, 1);              /* a server thread that holds nothing sends */
+    answer(&f, 5.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].parent_id, 0);
+    CHECK_EQ(f.call[0].root_id, f.call[0].id);
+    CHECK_EQ(f.call[0].depth, 0);
+
+    hop(&f, 10.0, 0, C, 1, S, 1, 2);              /* S/1 holds the client's message: id 2 */
+    hop(&f, 15.0, 1, S, 2, S2, 1, 3);             /* S/2 sends. It holds nothing: a top call. A missing link at worst, never a wrong one. */
+    answer(&f, 20.0, 1, S2, 1, S, 2);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].cpid, S);
+    CHECK_EQ(f.call[1].ctid, 2);
+    CHECK_EQ(f.call[1].parent_id, 0);
+    CHECK_EQ(f.call[1].root_id, 3);
+    fx_done(&f);
+}
+
+static void test_link_three_deep(void)            /* claim NeverTreeOfThree */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1: client > S */
+    hop(&f, 5.0, 0, S, 1, S2, 1, 2);              /* id 2: S > S2, inside 1 */
+    hop(&f, 9.0, 0, S2, 1, OTHER, 1, 3);          /* id 3: S2 > OTHER, inside 2 */
+    answer(&f, 20.0, 0, OTHER, 1, S2, 1);
+    answer(&f, 30.0, 0, S2, 1, S, 1);
+    answer(&f, 40.0, 0, S, 1, C, 1);
+
+    CHECK_EQ(f.n, 3);
+    CHECK_EQ(f.call[0].id, 3);
+    CHECK_EQ(f.call[0].parent_id, 2);
+    CHECK_EQ(f.call[0].root_id, 1);
+    CHECK_EQ(f.call[0].depth, 2);
+    CHECK_EQ(f.call[0].root_open, 1);
+    CHECK_EQ(f.call[1].id, 2);
+    CHECK_EQ(f.call[1].parent_id, 1);
+    CHECK_EQ(f.call[1].root_id, 1);
+    CHECK_EQ(f.call[1].depth, 1);
+    CHECK_EQ(f.call[1].root_open, 1);
+    CHECK_EQ(f.call[2].id, 1);
+    CHECK_EQ(f.call[2].parent_id, 0);
+    CHECK_EQ(f.call[2].root_id, 1);
+    CHECK_EQ(f.call[2].depth, 0);
+    CHECK_EQ(f.call[2].root_open, 0);
+    for (int i = 0; i < 3; i++) CHECK_EQ(f.call[i].guess, 0);
+    fx_done(&f);
+}
+
+static void test_link_depth_is_cut_at_16(void)    /* a chain deeper than 16 starts again as a top call */
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[32];
+    enum { BASE = 5000 };
+    for (int i = 0; i < 18; i++)                  /* process BASE+i sends to BASE+i+1, which then sends on: ids 1 to 18 */
+        hop(&f, i * 1.0, 0, BASE + i, 1, BASE + i + 1, 1, 100 + i);
+
+    const struct ms_open *deep = open_of(&f, o, 32, BASE + 16, 1);     /* id 17: depth 16, the deepest there is */
+    CHECK(deep != NULL);
+    if (deep != NULL) { CHECK_EQ(deep->id, 17); CHECK_EQ(deep->parent_id, 16); CHECK_EQ(deep->root_id, 1); }
+    const struct ms_open *cut = open_of(&f, o, 32, BASE + 17, 1);      /* id 18 would be depth 17 */
+    CHECK(cut != NULL);
+    if (cut != NULL) { CHECK_EQ(cut->id, 18); CHECK_EQ(cut->parent_id, 0); CHECK_EQ(cut->root_id, 18); }
+    fx_done(&f);
+}
+
+static void test_link_two_held_is_a_guess(void)   /* edge case: a thread holds two messages and sends; claim NeverGuess */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    hop(&f, 2.0, 0, C2, 1, S, 1, 2);              /* id 2: S/1 takes a second message before it answered the first */
+    hop(&f, 5.0, 0, S, 1, S2, 1, 3);              /* id 3: for which of the two? */
+    answer(&f, 9.0, 0, S2, 1, S, 1);
+
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].id, 3);
+    CHECK_EQ(f.call[0].parent_id, 2);             /* the message received last */
+    CHECK_EQ(f.call[0].root_id, 2);
+    CHECK_EQ(f.call[0].guess, 1);
+    fx_done(&f);
+}
+
+static void test_link_after_the_first_is_answered(void)   /* one message left, but this server has shown it holds two */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    hop(&f, 2.0, 0, C2, 1, S, 1, 2);              /* id 2 */
+    answer(&f, 4.0, 0, S, 1, C2, 1);              /* the second one is answered */
+    hop(&f, 5.0, 0, S, 1, S2, 1, 3);              /* id 3: S/1 holds only call 1 now */
+    answer(&f, 9.0, 0, S2, 1, S, 1);
+
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].id, 3);
+    CHECK_EQ(f.call[1].parent_id, 1);             /* not 2: that call is over */
+    CHECK_EQ(f.call[1].guess, 1);                 /* the process is marked: it does not work one message per thread */
+    fx_done(&f);
+}
+
+static void test_link_after_thread_moved_cpu(void)     /* the holder is found by its thread, not by its CPU */
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[4];
+    hop(&f, 0.0, 1, C, 1, S, 1, 1);               /* received on cpu 1 */
+    ready(&f, 4.0, S, 1);
+    running(&f, 4.5, 0, S, 1);                    /* S/1 now runs on cpu 0 */
+    smsg(&f, 5.0, 0, 2, S2);
+    const struct ms_open *inner = open_of(&f, o, 4, S, 1);
+    CHECK(inner != NULL);
+    if (inner != NULL) { CHECK_EQ(inner->id, 2); CHECK_EQ(inner->parent_id, 1); CHECK_EQ(inner->root_id, 1); }
+    fx_done(&f);
+}
+
+static void test_no_link_to_a_dead_client(void)   /* a call whose client thread is dead is nobody's parent */
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[4];
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    dead(&f, 3.0, C, 1);                          /* the client was killed while it waited */
+    running(&f, 4.0, 0, S, 1);
+    smsg(&f, 5.0, 0, 2, S2);
+    const struct ms_open *mine = open_of(&f, o, 4, S, 1);
+    CHECK(mine != NULL);
+    if (mine != NULL) { CHECK_EQ(mine->parent_id, 0); CHECK_EQ(mine->root_id, mine->id); }
+    fx_done(&f);
+}
+
+static void test_no_link_after_a_gap(void)        /* edge case: the kernel drops events while a tree is half done */
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[4];
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    gap(&f, 3.0, 9);                              /* the tracker forgets every open call */
+    running(&f, 4.0, 0, S, 1);
+    smsg(&f, 5.0, 0, 2, S2);
+    const struct ms_open *mine = open_of(&f, o, 4, S, 1);
+    CHECK(mine != NULL);
+    if (mine != NULL) { CHECK_EQ(mine->id, 2); CHECK_EQ(mine->parent_id, 0); CHECK_EQ(mine->root_id, 2); }
+    fx_done(&f);
+}
+
+static void test_open_call_has_its_link(void)     /* "blocked now" carries the ids too */
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[4];
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    running(&f, 4.0, 0, S, 1);
+    smsg(&f, 5.0, 0, 2, S2);                      /* sent, not received yet */
+    blocked(&f, 5.1, S, 1);
+
+    CHECK_EQ(tracker_open(f.tr, o, 4), 2);
+    const struct ms_open *top = open_of(&f, o, 4, C, 1), *inner = open_of(&f, o, 4, S, 1);
+    CHECK(top != NULL && inner != NULL);
+    if (top != NULL) { CHECK_EQ(top->id, 1); CHECK_EQ(top->parent_id, 0); CHECK_EQ(top->root_id, 1); CHECK_EQ(top->knot, 0); }
+    if (inner != NULL) { CHECK_EQ(inner->id, 2); CHECK_EQ(inner->parent_id, 1); CHECK_EQ(inner->root_id, 1); CHECK_EQ(inner->knot, 0); }
+    fx_done(&f);
+}
+
+static void test_finish_carries_the_link(void)    /* also for a call that is handed out at its exit event */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    running(&f, 4.0, 0, S, 1);
+    ksend(&f, 4.9, 0, T_DEMO, 0);                 /* S/1 enters MsgSend: id 2 begins here, inside call 1 */
+    smsg(&f, 5.0, 0, 2, S2);
+    blocked(&f, 5.1, S, 1);
+    running(&f, 5.2, 0, S2, 1);
+    rmsg(&f, 5.3, 0, 2, S2);
+    reply(&f, 55.0, 0, S, 1);
+    CHECK_EQ(f.n, 0);                             /* it waits for its exit event */
+    ready(&f, 55.1, S, 1);
+    running(&f, 55.2, 0, S, 1);
+    kexit(&f, 55.3, 0, 0, 0);
+
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].has_code, 1);
+    CHECK_EQ(f.call[0].id, 2);
+    CHECK_EQ(f.call[0].parent_id, 1);
+    CHECK_EQ(f.call[0].root_id, 1);
+    CHECK_EQ(f.call[0].depth, 1);
+    CHECK_EQ(f.call[0].guess, 0);
+    CHECK_EQ(f.call[0].handed, 0);
+    CHECK_EQ(f.call[0].root_open, 1);
+    fx_done(&f);
+}
+
+static void test_root_open_is_set_for_a_call_inside(void)   /* the chains view keeps such a call for its top call */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    hop(&f, 5.0, 0, S, 1, S2, 1, 2);
+    answer(&f, 9.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].root_open, 1);             /* call 1 is still open */
+    answer(&f, 12.0, 0, S, 1, C, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].root_open, 0);             /* a top call has no top call to wait for */
+    fx_done(&f);
+}
+
+static void test_root_open_is_clear_when_the_top_ended_first(void)   /* edge case: a top call times out while the call inside it still runs; claim NeverLate */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    hop(&f, 5.0, 0, S, 1, S2, 1, 2);
+    ready(&f, 100.0, C, 1);                       /* the client gives up: awake with no reply... */
+    other(&f, 100.2, C, 1);                       /* ...and on to something else */
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].id, 1);
+    CHECK_EQ(f.call[0].result, MS_UNBLOCKED);
+
+    answer(&f, 150.0, 0, S2, 1, S, 1);            /* the call inside ends later */
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].id, 2);
+    CHECK_EQ(f.call[1].parent_id, 1);
+    CHECK_EQ(f.call[1].root_id, 1);
+    CHECK_EQ(f.call[1].root_open, 0);             /* nothing to wait for: its top call is over */
+    fx_done(&f);
+}
+
+static void test_tracker_has(void)
+{
+    struct fx f; fx_init(&f);
+    CHECK_EQ(tracker_has(f.tr, 0), 0);
+    CHECK_EQ(tracker_has(f.tr, 1), 0);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    CHECK_EQ(tracker_has(f.tr, 1), 1);
+    CHECK_EQ(tracker_has(f.tr, 2), 0);
+    CHECK_EQ(tracker_has(f.tr, 0), 0);            /* 0 is "no call", also while entries without an id exist */
+    answer(&f, 10.0, 0, S, 1, C, 1);
+    CHECK_EQ(tracker_has(f.tr, 1), 0);            /* handed out */
+    fx_done(&f);
+}
+
+static void test_tracker_has_is_false_after_a_gap(void)     /* claim NeverOrphan: a call dropped without a word */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    CHECK_EQ(tracker_has(f.tr, 1), 1);
+    gap(&f, 5.0, 3);
+    CHECK_EQ(tracker_has(f.tr, 1), 0);
+    CHECK_EQ(f.n, 0);                             /* and it was never handed out */
+    fx_done(&f);
+}
+
+/* Finding F1 of the Chains model, step for step: a call is shown inside another, though the server had passed
+ * that message to another thread. Rule KnownMeansGuess. */
+static void test_f1_reply_from_another_thread_marks_the_process(void)
+{
+    struct fx f; fx_init(&f);
+    struct ms_open o[4];
+    hop(&f, 0.0, 0, C, 1, S, 2, 1);               /* 1. the client sends; thread 2 of the server receives. id 1 */
+                                                  /* 2. thread 2 passes the message to thread 1. The trace shows nothing. */
+    hop(&f, 5.0, 0, S, 2, S2, 1, 2);              /* 3. thread 2 sends to the backend, for another reason. id 2 */
+    const struct ms_open *inner = open_of(&f, o, 4, S, 2);
+    CHECK(inner != NULL);
+    if (inner != NULL) CHECK_EQ(inner->parent_id, 1);   /* 4. thread 2 "holds" one message: linked, and nothing says guess yet */
+
+    answer(&f, 10.0, 1, S, 1, C, 1);              /* 5. thread 1 answers the client */
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].id, 1);
+    CHECK_EQ(f.call[0].handed, 1);                /* another thread answered than the one that received */
+
+    answer(&f, 20.0, 0, S2, 1, S, 2);             /* 6. the backend call ends: its link is now a guess */
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].id, 2);
+    CHECK_EQ(f.call[1].parent_id, 1);
+    CHECK_EQ(f.call[1].guess, 1);
+
+    hop(&f, 30.0, 0, C, 1, S, 2, 3);              /* later: thread 2 takes one message and sends. ids 3 and 4 */
+    hop(&f, 35.0, 0, S, 2, S2, 1, 4);
+    inner = open_of(&f, o, 4, S, 2);
+    CHECK(inner != NULL);
+    if (inner != NULL) CHECK_EQ(inner->parent_id, 3);
+    answer(&f, 40.0, 0, S2, 1, S, 2);
+    CHECK_EQ(f.n, 3);
+    CHECK_EQ(f.call[2].id, 4);
+    CHECK_EQ(f.call[2].guess, 1);                 /* every later link through this server is a guess */
+    fx_done(&f);
+}
+
+static void test_two_held_marks_the_process(void)      /* sign 2 */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    hop(&f, 2.0, 0, C2, 1, S, 1, 2);              /* id 2: S/1 holds two */
+    answer(&f, 4.0, 0, S, 1, C2, 1);
+    answer(&f, 5.0, 0, S, 1, C, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[0].handed, 0);
+    CHECK_EQ(f.call[1].handed, 0);
+
+    hop(&f, 10.0, 0, C, 1, S, 1, 3);              /* id 3: one message, held alone */
+    hop(&f, 12.0, 0, S, 1, S2, 1, 4);             /* id 4 */
+    answer(&f, 14.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 3);
+    CHECK_EQ(f.call[2].parent_id, 3);
+    CHECK_EQ(f.call[2].guess, 1);                 /* this server has shown that it does not work one message at a time */
+    fx_done(&f);
+}
+
+static void test_reply_to_unseen_call_marks_the_process(void)   /* sign 3 */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1: S/1 holds a message msgscope saw */
+    running(&f, 3.0, 0, S, 1);
+    reply(&f, 3.1, 0, C2, 1);                     /* S/1 answers a call msgscope never saw start: it held that one too */
+    CHECK_EQ(tracker_counts(f.tr)->partial, 1);
+    hop(&f, 5.0, 0, S, 1, S2, 1, 2);              /* id 2 */
+    answer(&f, 9.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].parent_id, 1);
+    CHECK_EQ(f.call[0].guess, 1);
+    fx_done(&f);
+}
+
+static void test_reply_to_unseen_call_with_nothing_held_marks_nothing(void)   /* msgscope started in the middle of a call */
+{
+    struct fx f; fx_init(&f);
+    running(&f, 0.0, 0, S, 1);
+    reply(&f, 0.1, 0, C2, 1);                     /* the end of a call from before msgscope started. S/1 holds nothing we know of. */
+    hop(&f, 5.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    hop(&f, 7.0, 0, S, 1, S2, 1, 2);              /* id 2 */
+    answer(&f, 9.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].parent_id, 1);
+    CHECK_EQ(f.call[0].guess, 0);
+    fx_done(&f);
+}
+
+static void test_marked_process_gives_guesses(void)    /* the mark is the process's, not the thread's; another server is not touched */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1, received by S/1 */
+    answer(&f, 2.0, 0, S, 2, C, 1);               /* answered by S/2: S is marked */
+    CHECK_EQ(f.call[0].handed, 1);
+
+    hop(&f, 10.0, 0, C2, 1, S, 3, 2);             /* id 2: a third thread of S takes one message... */
+    hop(&f, 12.0, 0, S, 3, S2, 1, 3);             /* id 3: ...and sends */
+    hop(&f, 13.0, 0, S2, 1, OTHER, 1, 4);         /* id 4: S2/1 holds exactly one message and sends. S2 is not marked. */
+    answer(&f, 14.0, 0, OTHER, 1, S2, 1);
+    answer(&f, 15.0, 0, S2, 1, S, 3);
+    CHECK_EQ(f.n, 3);
+    CHECK_EQ(f.call[1].id, 4);
+    CHECK_EQ(f.call[1].parent_id, 3);
+    CHECK_EQ(f.call[1].guess, 0);
+    CHECK_EQ(f.call[2].id, 3);
+    CHECK_EQ(f.call[2].parent_id, 2);
+    CHECK_EQ(f.call[2].guess, 1);
+    fx_done(&f);
+}
+
+static void test_mark_goes_with_the_process(void)      /* a new program with the same process id starts clean */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    answer(&f, 2.0, 0, S, 2, C, 1);               /* S is marked */
+    proc_gone(&f, 5.0, S);
+
+    hop(&f, 10.0, 0, C, 1, S, 1, 2);              /* id 2 */
+    hop(&f, 12.0, 0, S, 1, S2, 1, 3);             /* id 3 */
+    answer(&f, 14.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].parent_id, 2);
+    CHECK_EQ(f.call[1].guess, 0);
+    fx_done(&f);
+}
+
+static void test_marks_go_at_a_gap(void)          /* after dropped events the end of a process may have been missed */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);               /* id 1 */
+    answer(&f, 2.0, 0, S, 2, C, 1);               /* S is marked */
+    gap(&f, 5.0, 4);
+
+    hop(&f, 10.0, 0, C, 1, S, 1, 2);              /* id 2 */
+    hop(&f, 12.0, 0, S, 1, S2, 1, 3);             /* id 3 */
+    answer(&f, 14.0, 0, S2, 1, S, 1);
+    CHECK_EQ(f.n, 2);
+    CHECK_EQ(f.call[1].parent_id, 2);
+    CHECK_EQ(f.call[1].guess, 0);
+    fx_done(&f);
+}
+
+/* ---------------------------------------------------------------- deadlocks
+ *
+ * A blocked call is stuck when every live thread of
+ * the server it waits on is stuck too. Stuck calls that hang together are a
+ * knot. Rule AlarmIsReal of docs/models/Chains.tla.
+ */
+enum { A = 7001, B = 7002, X = 7003, Y = 7004 };
+
+/* The knot number of this client thread's open call; -1 when it has none. */
+static int knot_of(struct fx *f, int cpid, int ctid)
+{
+    struct ms_open o[16];
+    const struct ms_open *mine = open_of(f, o, 16, cpid, ctid);
+    return mine != NULL ? mine->knot : -1;
+}
+
+/* Thread cpid/ctid, on cpu, sends to spid, and nobody receives. Ends send-blocked. */
+static void send_only(struct fx *f, double t, int cpu, int cpid, int ctid, int spid, int64_t rcvid)
+{
+    running(f, t, cpu, cpid, ctid);
+    smsg(f, t + 0.1, cpu, rcvid, spid);
+    blocked(f, t + 0.2, cpid, ctid);
+}
+
+static void test_thread_joins_at_its_first_event(void)
+{
+    struct fx f; fx_init(&f);
+    CHECK_EQ(tracker_threads(f.tr, 0), 0);
+    other(&f, 0.0, A, 1);                         /* receive-blocked: any thread state will do */
+    ready(&f, 0.1, A, 2);
+    running(&f, 0.2, 0, B, 1);
+    created(&f, 0.3, B, 5);
+    blocked(&f, 0.4, B, 6);
+    running(&f, 0.5, 1, A, 1);                    /* the same thread again: counted once */
+    CHECK_EQ(tracker_threads(f.tr, A), 2);
+    CHECK_EQ(tracker_threads(f.tr, B), 3);
+    CHECK_EQ(tracker_threads(f.tr, X), 0);
+    CHECK_EQ(tracker_threads(f.tr, 0), 5);
+    fx_done(&f);
+}
+
+static void test_thread_leaves_when_dead(void)
+{
+    struct fx f; fx_init(&f);
+    other(&f, 0.0, A, 1);
+    other(&f, 0.1, A, 2);
+    dead(&f, 1.0, A, 2);
+    CHECK_EQ(tracker_threads(f.tr, A), 1);
+    dead(&f, 1.1, A, 9);                          /* a thread we never saw alive */
+    CHECK_EQ(tracker_threads(f.tr, A), 1);
+    ready(&f, 2.0, A, 2);                         /* the id is used again: a new thread */
+    CHECK_EQ(tracker_threads(f.tr, A), 2);
+    fx_done(&f);
+}
+
+static void test_threads_leave_with_the_process(void)
+{
+    struct fx f; fx_init(&f);
+    other(&f, 0.0, A, 1);
+    other(&f, 0.1, A, 2);
+    other(&f, 0.2, B, 1);
+    proc_gone(&f, 1.0, A);
+    CHECK_EQ(tracker_threads(f.tr, A), 0);
+    CHECK_EQ(tracker_threads(f.tr, B), 1);
+    fx_done(&f);
+}
+
+static void test_threads_stay_after_a_gap(void)   /* threads do not vanish because events were dropped */
+{
+    struct fx f; fx_init(&f);
+    other(&f, 0.0, A, 1);
+    other(&f, 0.1, B, 1);
+    gap(&f, 1.0, 7);
+    CHECK_EQ(tracker_threads(f.tr, 0), 2);
+    fx_done(&f);
+}
+
+static void test_knot_two_servers_call_each_other(void)    /* edge case; claim NeverAlarm */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, A, 1, B, 1, 1);               /* A/1 waits for B/1's reply */
+    CHECK_EQ(knot_of(&f, A, 1), 0);               /* B/1 is free: it can answer */
+    send_only(&f, 5.0, 0, B, 1, A, 2);            /* B/1 sends to A. A's only thread is waiting: it cannot receive. */
+    CHECK_EQ(open_count(&f), 2);
+    CHECK_EQ(knot_of(&f, A, 1), 1);
+    CHECK_EQ(knot_of(&f, B, 1), 1);
+    fx_done(&f);
+}
+
+static void test_knot_of_three_with_a_waiting_client(void) /* the demo: client > relay > server > relay */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, A, 1, 1);               /* the client waits on the relay */
+    hop(&f, 2.0, 0, A, 1, B, 1, 2);               /* the relay waits on the server */
+    CHECK_EQ(knot_of(&f, C, 1), 0);
+    CHECK_EQ(knot_of(&f, A, 1), 0);
+    send_only(&f, 4.0, 0, B, 1, A, 3);            /* the server calls the relay back */
+    CHECK_EQ(open_count(&f), 3);
+    CHECK_EQ(knot_of(&f, C, 1), 1);               /* the client is stuck behind them: the same knot */
+    CHECK_EQ(knot_of(&f, A, 1), 1);
+    CHECK_EQ(knot_of(&f, B, 1), 1);
+    fx_done(&f);
+}
+
+/* Finding F2 of the Chains model, step for step: the alarm must not fire while a free thread of the server
+ * can still take the message. Rule AlarmIsReal. */
+static void test_f2_free_thread_means_no_knot(void)
+{
+    struct fx f; fx_init(&f);
+    other(&f, 0.0, S, 1);                         /* the server has two threads; thread 1 waits in MsgReceive */
+    send_only(&f, 1.0, 0, B, 1, S, 1);            /* 1. the backend's only thread sends to the server. Nobody has taken it yet. */
+    send_only(&f, 2.0, 1, S, 2, B, 2);            /* 2. thread 2 of the server sends to the backend, whose thread is blocked */
+    CHECK_EQ(open_count(&f), 2);
+    CHECK_EQ(knot_of(&f, B, 1), 0);               /* 3. a loop of blocked threads, but no deadlock: */
+    CHECK_EQ(knot_of(&f, S, 2), 0);
+    running(&f, 3.0, 0, S, 1);                    /* 4. thread 1 is free. It takes the backend's message and answers. */
+    rmsg(&f, 3.1, 0, 1, S);
+    reply(&f, 3.2, 0, B, 1);
+    CHECK_EQ(f.n, 1);
+    CHECK_EQ(f.call[0].cpid, B);
+
+    dead(&f, 10.0, S, 1);                         /* the same loop with thread 1 gone is a deadlock */
+    send_only(&f, 11.0, 0, B, 1, S, 3);
+    CHECK_EQ(knot_of(&f, B, 1), 1);
+    CHECK_EQ(knot_of(&f, S, 2), 1);
+    fx_done(&f);
+}
+
+static void test_no_knot_when_the_server_is_only_slow(void)     /* edge case */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, C, 1, S, 1, 1);
+    other(&f, 1.0, S, 1);                         /* the server sleeps, or computes: it is not blocked in a call */
+    feed(&f, MS_OTHER_STATE, 5000.0, 0, OTHER, 1, 0, 0);    /* five seconds later */
+    CHECK_EQ(open_count(&f), 1);
+    CHECK_EQ(knot_of(&f, C, 1), 0);
+    fx_done(&f);
+}
+
+static void test_no_knot_for_a_server_with_no_known_thread(void)    /* edge case */
+{
+    struct fx f; fx_init(&f);
+    send_only(&f, 0.0, 0, C, 1, S, 1);            /* no thread of S was ever seen: nothing says they are all stuck */
+    CHECK_EQ(tracker_threads(f.tr, S), 0);
+    CHECK_EQ(knot_of(&f, C, 1), 0);
+    fx_done(&f);
+}
+
+static void test_two_knots_get_two_numbers(void)  /* the knot with the oldest call is number 1 */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, X, 1, Y, 1, 1);               /* the older pair */
+    hop(&f, 1.0, 1, A, 1, B, 1, 2);
+    send_only(&f, 2.0, 1, B, 1, A, 3);            /* A and B are stuck first... */
+    CHECK_EQ(knot_of(&f, A, 1), 1);
+    CHECK_EQ(knot_of(&f, X, 1), 0);
+    send_only(&f, 3.0, 0, Y, 1, X, 4);            /* ...then X and Y, whose first call is older */
+    CHECK_EQ(knot_of(&f, X, 1), 1);
+    CHECK_EQ(knot_of(&f, Y, 1), 1);
+    CHECK_EQ(knot_of(&f, A, 1), 2);
+    CHECK_EQ(knot_of(&f, B, 1), 2);
+    fx_done(&f);
+}
+
+static void test_self_send_is_a_knot(void)        /* a one-thread program that sends to its own channel */
+{
+    struct fx f; fx_init(&f);
+    send_only(&f, 0.0, 0, A, 1, A, 1);
+    CHECK_EQ(knot_of(&f, A, 1), 1);
+    created(&f, 1.0, A, 2);                       /* a second thread could receive it */
+    CHECK_EQ(knot_of(&f, A, 1), 0);
+    fx_done(&f);
+}
+
+static void test_no_knot_once_a_client_wakes(void)     /* a timeout is about to end it */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, A, 1, B, 1, 1);
+    send_only(&f, 5.0, 0, B, 1, A, 2);
+    CHECK_EQ(knot_of(&f, A, 1), 1);
+    ready(&f, 300.0, B, 1);                       /* B/1's send timed out: it is awake, with no reply */
+    CHECK_EQ(open_count(&f), 1);                  /* its call is no longer "blocked now" */
+    CHECK_EQ(knot_of(&f, A, 1), 0);               /* and B/1 can go on to answer A */
+    fx_done(&f);
+}
+
+static void test_open_count_needs_no_buffer(void) /* asking only for the number still works */
+{
+    struct fx f; fx_init(&f);
+    hop(&f, 0.0, 0, A, 1, B, 1, 1);
+    send_only(&f, 5.0, 0, B, 1, A, 2);
+    CHECK_EQ(tracker_open(f.tr, NULL, 0), 2);
+    struct ms_open one[1];
+    CHECK_EQ(tracker_open(f.tr, one, 1), 2);      /* more than fit: the number is still the whole */
+    CHECK_EQ(one[0].knot, 1);
+    fx_done(&f);
+}
+
 int main(void)
 {
     RUN(test_send_receive_reply);
@@ -1402,5 +2113,43 @@ int main(void)
     RUN(test_reply_to_a_dead_thread_is_shown_at_once);
     RUN(test_names);
     RUN(test_pid_reuse);
+    RUN(test_call_has_an_id);
+    RUN(test_ids_count_up_in_start_order);
+    RUN(test_id_is_kept_from_entry_to_send);
+    RUN(test_link_one_held);
+    RUN(test_link_none_held);
+    RUN(test_link_three_deep);
+    RUN(test_link_depth_is_cut_at_16);
+    RUN(test_link_two_held_is_a_guess);
+    RUN(test_link_after_the_first_is_answered);
+    RUN(test_link_after_thread_moved_cpu);
+    RUN(test_no_link_to_a_dead_client);
+    RUN(test_no_link_after_a_gap);
+    RUN(test_open_call_has_its_link);
+    RUN(test_finish_carries_the_link);
+    RUN(test_root_open_is_set_for_a_call_inside);
+    RUN(test_root_open_is_clear_when_the_top_ended_first);
+    RUN(test_tracker_has);
+    RUN(test_tracker_has_is_false_after_a_gap);
+    RUN(test_f1_reply_from_another_thread_marks_the_process);
+    RUN(test_two_held_marks_the_process);
+    RUN(test_reply_to_unseen_call_marks_the_process);
+    RUN(test_reply_to_unseen_call_with_nothing_held_marks_nothing);
+    RUN(test_marked_process_gives_guesses);
+    RUN(test_mark_goes_with_the_process);
+    RUN(test_marks_go_at_a_gap);
+    RUN(test_thread_joins_at_its_first_event);
+    RUN(test_thread_leaves_when_dead);
+    RUN(test_threads_leave_with_the_process);
+    RUN(test_threads_stay_after_a_gap);
+    RUN(test_knot_two_servers_call_each_other);
+    RUN(test_knot_of_three_with_a_waiting_client);
+    RUN(test_f2_free_thread_means_no_knot);
+    RUN(test_no_knot_when_the_server_is_only_slow);
+    RUN(test_no_knot_for_a_server_with_no_known_thread);
+    RUN(test_two_knots_get_two_numbers);
+    RUN(test_self_send_is_a_knot);
+    RUN(test_no_knot_once_a_client_wakes);
+    RUN(test_open_count_needs_no_buffer);
     return T_DONE("test_tracker");
 }

@@ -1,4 +1,4 @@
-/* A very small JSON checker for the tests: objects, strings, numbers, true, false and null.
+/* A very small JSON checker for the tests: objects, arrays, strings, numbers, true, false and null.
  * is_json(s) is 1 when s is one whole value. */
 #ifndef MSGSCOPE_T_JSON_H
 #define MSGSCOPE_T_JSON_H
@@ -36,6 +36,17 @@ static const char *j_value(const char *p)
             p = j_value(p + 1);         if (p == NULL) return NULL;
             p = j_ws(p);
             if (*p == '}') return p + 1;
+            if (*p != ',') return NULL;
+            p++;
+        }
+    }
+    if (*p == '[') {
+        p = j_ws(p + 1);
+        if (*p == ']') return p + 1;
+        for (;;) {
+            p = j_value(p);             if (p == NULL) return NULL;
+            p = j_ws(p);
+            if (*p == ']') return p + 1;
             if (*p != ',') return NULL;
             p++;
         }

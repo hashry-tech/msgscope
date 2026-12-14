@@ -59,6 +59,52 @@ The demo's calls in the new traces, against what the client printed:
 | `t9b` | `ok`, `ETIMEDOUT` after 100.9 ms, `ok` | reply, no reply after 101.1 ms (Connection timed out), reply |
 | `t9c` | `ok` after 300.5 and 301.0 ms, then `ETIMEDOUT` after 101.2 ms | reply after 300.6 and 301.0 ms, then no reply after 101.2 ms (Connection timed out) |
 
+## Traces with a chain and a deadlock
+
+Recorded on 2026-12-07 with `spike/t15.sh`, on the same target and in the same
+way as the traces above. Here a third program, `demo_relay`, stands between
+the client and the server: it calls `demo_server` before it answers.
+
+| File | What was running | What the demo client printed |
+| --- | --- | --- |
+| `t15a.kev` | `demo_server --work-ms 50`, `demo_relay --work-ms 10`, 5 calls of `demo_client --to relay` | reply after 63.2, 66.1, 64.0, 65.5 and 66.1 ms |
+| `t15b.kev` | `demo_server --call-back`, `demo_relay`, 1 call of `demo_client --to relay`. `demo_server` was slain 5 s after the call. | "no reply after 5009.1 ms (No such process)" |
+
+In `t15b` the server sends a message back to the relay before it answers. The
+relay's one thread waits for that very answer, so nobody takes the message:
+three calls that cannot end by themselves. `pidin` showed one thread each for
+`demo_server` and `demo_relay` while they hung.
+
+What `traceprinter` counts in them:
+
+| Trace | Entries of a send | Exits | Exits with an error |
+| --- | --- | --- | --- |
+| `t15a` | 325 | 325 | 43 |
+| `t15b` | 1,016 | 1,016 | 126: two with errno 3 (`ESRCH`) and one with errno 39 |
+
+What msgscope shows, against what the client printed:
+
+| Trace | msgscope shows | The client printed |
+| --- | --- | --- |
+| `t15a` | Five trees. The top calls took 63.2, 66.1, 64.0, 65.5 and 66.1 ms. Inside each, `demo_relay > demo_server` took 51.9 to 55.1 ms. OWN of the top calls is 10.8 to 11.5 ms: the relay's `--work-ms 10`. | reply after 63.2, 66.1, 64.0, 65.5 and 66.1 ms |
+| `t15b` | A `DEADLOCK` block with three calls, 1.2 s after the last of them was sent. `DEADLOCK over` after 5.3 s. The client's call ends with `ESRCH` after 5009.1 ms. | no reply after 5009.1 ms (No such process) |
+
+The call `demo_server > demo_relay` in `t15b` ends with errno 39, which msgscope
+prints by its QNX name, `EL3HLT`. That is what the kernel logs for the send of
+a thread that a signal ended, and `traceprinter` prints the same number. No
+program ever saw that value: the thread was gone.
+
+`spike/crosscheck.py`, which reads `traceprinter`'s text with separate code
+(see below), agrees on both:
+
+| Trace | Finished calls | Same in both | With a type and a result in both | Same result | Same type |
+| --- | --- | --- | --- | --- | --- |
+| `t15a` | 471 | 471 | 324 | 324 | 324 |
+| `t15b` | 1,159 | 1,159 | 1,007 | 1,007 | 1,006, and 1 confirmed by the thread's own events |
+
+One call in `t15b` has a type and no result: a `_PROC_SPAWN` of the shell,
+whose thread did not come back from that send inside the trace.
+
 ## The .expected files
 
 `<trace>.expected` is what this command must print, byte for byte:
@@ -70,6 +116,11 @@ msgscope --read tests/fixtures/<trace>.kev --name demo_
 That is every call where a demo program is the client or the server. The test
 `test_replay_fixtures` in `tests/test_cli.sh` compares them on every
 `make host-test`.
+
+`t15a.chains.expected` and `t15b.chains.expected` are the same with `--chains`:
+the tests `chains_replay` and `deadlock_replay_chains` compare them. Their
+times are those of the lines view, and a top call's OWN is its total less the
+call inside it: 63.2 ms less 51.9 ms is 11.3 ms in the first tree of `t15a`.
 
 The files were made by msgscope itself, so on their own they only show that
 its output has not changed. They were checked in two ways before they were
@@ -136,6 +187,50 @@ make host
 python3 spike/crosscheck.py tests/fixtures/t3a.kev /tmp/t3a.txt build/host/msgscope
 ```
 
+## Traces made by hand
+
+Two traces were not recorded. `tests/fake/hand_trace.py` writes them, event by
+event, in the shapes the recorded traces have: one CPU, a clock of one tick
+per microsecond, and only the events msgscope reads.
+
+| File | What it holds |
+| --- | --- |
+| `hand-chain.kev` | `demo_client` calls `demo_relay`, which works 10 ms, calls `demo_server` (50 ms), works 1 ms more and answers. Five times, half a second apart. |
+| `hand-deadlock.kev` | The same call, but `demo_server` calls `demo_relay` back before it answers. Each has one thread, so nothing can move. Five seconds later `demo_server` is killed, and the two open calls end with `ESRCH`. A fourth program runs ten times a second all along, so that the trace clock goes on. |
+
+They are there so that a chain and a deadlock are the same on every run, with
+no QNX machine at hand. They do not show that msgscope reads a real system
+right: the recorded traces do that.
+
+What msgscope must print for them, byte for byte:
+
+| File | Command |
+| --- | --- |
+| `hand-chain.chains.expected` | `msgscope --read tests/fixtures/hand-chain.kev --chains --name demo_` |
+| `hand-deadlock.expected` | `msgscope --read tests/fixtures/hand-deadlock.kev --name demo_` |
+| `hand-deadlock.chains.expected` | `msgscope --read tests/fixtures/hand-deadlock.kev --chains --name demo_` |
+
+These three files were not made by msgscope. They were worked out from the
+times in the script and from the formats, and then compared:
+
+- The chain: the top call runs from 10 us to 61,070 us after its start, so
+  61.1 ms. The call inside it runs from 10,030 us to 60,050 us: 50.0 ms.
+  OWN of the top call is the difference, 11.0 ms, which is 18% of 61.1 ms.
+- The deadlock: the last of its three calls is sent 100.502050 s after boot.
+  msgscope looks for deadlocks four times a second of trace time. The look at
+  100.8 s is the first to see it, and the look at 102.0 s is the first one a
+  full second later: "blocked for 1.5s". The look at 105.6 s is the first
+  after the kill: "over after 5.1s".
+
+The first 2,631 bytes of `hand-deadlock.kev` end before the kill. The test
+`deadlock_in_table` replays just those, to see the table's `DEADLOCK` line.
+
+To write the two traces again:
+
+```sh
+python3 tests/fake/hand_trace.py tests/fixtures
+```
+
 ## When the output format changes on purpose
 
 Look at the difference first. Then make the files again. (`t9d` has no demo
@@ -153,7 +248,10 @@ been cut.
 
 ```sh
 make host
-for t in t3a t3c t3d t3e t3f t9a t9b t9c; do
+for t in t3a t3c t3d t3e t3f t9a t9b t9c t15a t15b; do
   build/host/msgscope --read tests/fixtures/$t.kev --name demo_ > tests/fixtures/$t.expected
+done
+for t in t15a t15b; do
+  build/host/msgscope --read tests/fixtures/$t.kev --chains --name demo_ > tests/fixtures/$t.chains.expected
 done
 ```

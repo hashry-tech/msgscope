@@ -1,6 +1,6 @@
 // How the page writes numbers, and how it orders devices. Plain functions with
 // no browser in them: `npm test` runs them in Node (web/test/format.test.js).
-import type { CallRow, DeviceRow } from './api';
+import type { CallRow, DeviceRow, OpenRow } from './api';
 
 /** A time in microseconds, written as the terminal writes it: 43us, 51.0ms, 10.0s. The same steps as fmt_dur() in src/fmt.c. */
 export function dur(us: number | null | undefined): string {
@@ -117,12 +117,14 @@ export function warnings(d: DeviceRow): string[] {
 	return out;
 }
 
-/** The worst first, in the order GET /api/devices gives: sending before offline, then calls blocked now, then the longest call, then the name. */
+/** The worst first, in the order GET /api/devices gives: sending before offline, then a deadlock, then calls blocked now, then the longest call, then the name. */
 export function sortDevices(rows: DeviceRow[]): DeviceRow[] {
 	const worst = (d: DeviceRow) => d.worst_us ?? -1;
+	const deadlock = (d: DeviceRow) => (d.deadlocked ?? 0) > 0;
 	return [...rows].sort((a, b) => {
 		const offA = a.state === 'offline', offB = b.state === 'offline';
 		if (offA !== offB) return offA ? 1 : -1;
+		if (deadlock(a) !== deadlock(b)) return deadlock(a) ? -1 : 1;
 		if (a.blocked_now !== b.blocked_now) return b.blocked_now - a.blocked_now;
 		if (worst(a) !== worst(b)) return worst(b) - worst(a);
 		return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
@@ -143,19 +145,83 @@ export function applyDevices(rows: DeviceRow[], changed: DeviceRow[]): DeviceRow
 /** A call or a time this long, in microseconds, is shown in red. */
 export const SLOW_US = 1_000_000;
 
-/** Has this device a call that has been blocked for a second or more? A batch often ends while a call is on its way: that is not it. */
+/**
+ * Has this device a call that has been blocked for a second or more, or a deadlock? A batch often
+ * ends while a call is on its way: that is not it. A deadlock counts whatever its age: the device
+ * reports one only after it has lasted a second, and it never ends by itself.
+ */
 export function stuck(d: DeviceRow): boolean {
+	if ((d.deadlocked ?? 0) > 0) return true;
 	return d.blocked_now > 0 && (d.oldest_blocked_us ?? 0) >= SLOW_US;
 }
 
-/** The fleet added up, for the tiles on top of the page. `stuck` is the number of devices with a stuck call. */
+/** The fleet added up, for the tiles on top of the page. `stuck` is the number of devices with a stuck call, `deadlocked` of those with a deadlock. */
 export function totals(rows: DeviceRow[]) {
-	let online = 0, callsPerS = 0, blocked = 0, stuckDevices = 0;
+	let online = 0, callsPerS = 0, blocked = 0, stuckDevices = 0, deadlocked = 0;
 	for (const d of rows) {
 		if (d.state === 'online') online++;
 		callsPerS += d.calls_per_s;
 		blocked += d.blocked_now;
 		if (stuck(d)) stuckDevices++;
+		if ((d.deadlocked ?? 0) > 0) deadlocked++;
 	}
-	return { devices: rows.length, online, away: rows.length - online, callsPerS, blocked, stuck: stuckDevices };
+	return { devices: rows.length, online, away: rows.length - online, callsPerS, blocked, stuck: stuckDevices, deadlocked };
+}
+
+// ---- chains and deadlocks
+
+/** A call's share of its top call's time, in whole percent as the terminal's chains view writes it: 18%. Nothing for a call with no tree. */
+export function sharePct(x: number | null | undefined): string {
+	return x == null ? '' : `${Math.round(x * 100)}%`;
+}
+
+/** The first line of the deadlock box. The terminal says the same. */
+export function deadlockText(calls: number): string {
+	return calls === 1 ? 'Deadlock: 1 call can never end by itself.' : `Deadlock: ${count(calls)} calls can never end by themselves.`;
+}
+
+/** The blocked calls that are in a deadlock, one list per deadlock, in the order the server gives them: who waits on whom. */
+export function deadlocks(open: OpenRow[]): OpenRow[][] {
+	const groups = new Map<number, OpenRow[]>();
+	for (const o of open) {
+		if (!o.deadlock) continue;
+		const g = groups.get(o.deadlock);
+		if (g) g.push(o);
+		else groups.set(o.deadlock, [o]);
+	}
+	return [...groups.values()];
+}
+
+const isTop = (c: CallRow) => !c.depth;
+
+/** How many top calls the list holds: its trees. */
+export function topCalls(calls: CallRow[]): number {
+	return calls.filter(isTop).length;
+}
+
+/** The rows of the first `n` trees: a tree is shown whole or not at all. */
+export function firstTrees(calls: CallRow[], n: number): CallRow[] {
+	let tops = 0;
+	for (let i = 0; i < calls.length; i++) {
+		if (isTop(calls[i]) && ++tops > n) return calls.slice(0, i);
+	}
+	return calls;
+}
+
+/** For each row: is it where its tree spent the most time? The row with the largest own time of a tree of two or more; the first of them. */
+export function slowestParts(calls: CallRow[]): boolean[] {
+	const out = calls.map(() => false);
+	for (let start = 0; start < calls.length; ) {
+		let end = start + 1;
+		while (end < calls.length && !isTop(calls[end])) end++;
+		if (end - start >= 2) {
+			let most = start;
+			for (let i = start + 1; i < end; i++) {
+				if ((calls[i].own_us ?? calls[i].total_us) > (calls[most].own_us ?? calls[most].total_us)) most = i;
+			}
+			out[most] = true;
+		}
+		start = end;
+	}
+	return out;
 }

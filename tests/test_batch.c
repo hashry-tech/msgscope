@@ -506,7 +506,7 @@ static void test_batch_hello_line(void)
     CHECK_EQ(batch_due(b, SEC(109.9)), 0);
     CHECK_EQ(batch_due(b, SEC(110)), 1);                        /* 10 seconds of trace time are over */
 
-    struct batch_src src = { tr, n, &INFO, NULL, 2 };
+    struct batch_src src = { tr, n, &INFO, NULL, 2, NULL };
     size_t len = 0;
     char *t = batch_build(b, SEC(110), &src, &len);
     CHECK(t != NULL);
@@ -522,7 +522,7 @@ static void test_batch_hello_line(void)
     CHECK_EQ(batch_due(b, SEC(115)), 0);                        /* the next interval started at 110 */
     CHECK_EQ(batch_due(b, SEC(120)), 1);
 
-    struct batch_src bare = { NULL, NULL, NULL, NULL, 0 };      /* nothing known: still a proper line */
+    struct batch_src bare = { NULL, NULL, NULL, NULL, 0, NULL };      /* nothing known: still a proper line */
     t = batch_build(b, SEC(120), &bare, &len);
     CHECK(t != NULL);
     if (t != NULL) {
@@ -566,7 +566,7 @@ static void test_batch_is_json_lines(void)
     batch_add_call(b, &noent, n, &INFO);
     batch_add_call(b, &gone, n, &INFO);
 
-    struct batch_src src = { NULL, n, &INFO, NULL, 0 };
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
     size_t len = 0;
     char *t = batch_build(b, SEC(2680), &src, &len);
     CHECK(t != NULL);
@@ -624,14 +624,15 @@ static void test_batch_open_rows(void)           /* the calls that are blocked r
     struct batch *b = batch_new("car-2", "r1", 10, MS(10));
     batch_due(b, MS(0.5));
     struct filter self = { SELF, 0, 0, NULL, 0 };
-    struct batch_src src = { tr, n, &INFO, &self, 0 };
+    struct batch_src src = { tr, n, &INFO, &self, 0, NULL };
     size_t len = 0;
     char *t = batch_build(b, MS(100), &src, &len);
     CHECK(t != NULL);
     if (t != NULL) {
         CHECK_EQ(count_lines(t, "{\"k\":\"open\""), 1);          /* only the one open for longer than the slow limit */
         CHECK_STR(nth_line(t, "{\"k\":\"open\"", 0),
-            "{\"k\":\"open\",\"client\":\"demo_client\",\"ctid\":1,\"server\":\"demo_server\",\"age_us\":99000,\"received\":true}");
+            "{\"k\":\"open\",\"client\":\"demo_client\",\"ctid\":1,\"server\":\"demo_server\",\"age_us\":99000,\"received\":true,"
+            "\"id\":1,\"parent\":null,\"root\":1,\"stid\":1,\"deadlock\":0}");
         CHECK(every_line_is_json(t));
     }
     free(t);
@@ -652,7 +653,7 @@ static void batch_run_call(struct replay *r, const struct ms_call *c)
 static void batch_run_cut(struct replay *r, uint64_t now)
 {
     struct batch_run *g = r->user;
-    struct batch_src src = { r->tr, r->nm, decoder_info(r->d), NULL, 0 };
+    struct batch_src src = { r->tr, r->nm, decoder_info(r->d), NULL, 0, NULL };
     size_t len;
     char *t = batch_build(g->b, now, &src, &len);
     if (g->n < 64) g->text[g->n] = t; else free(t);
@@ -720,7 +721,7 @@ static void test_batch_tail_mode(void)           /* during a tail: one second pe
 
     struct ms_call wr = coded(typed(a_call(0.012, 0.085, MS_REPLIED), 0x102, 0), 0, 64);     /* fast, and still sent */
     batch_add_call(b, &wr, n, &INFO);
-    struct batch_src src = { NULL, n, &INFO, NULL, 0 };
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
     size_t len = 0;
     char *t = batch_build(b, SEC(101), &src, &len);
     CHECK(t != NULL);
@@ -749,7 +750,7 @@ static void test_batch_switch_tail_ends_the_interval(void)   /* a batch marked "
 {
     struct names *n = demo_names();
     struct batch *b = batch_new("car-2", "r1", 10, MS(10));
-    struct batch_src src = { NULL, n, &INFO, NULL, 0 };
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
     struct ms_call fast = coded(typed(a_call(0.012, 0.085, MS_REPLIED), 0x102, 0), 0, 64);
     size_t len = 0;
 
@@ -826,7 +827,7 @@ static void test_batch_stays_under_the_server_limit(void)       /* the server re
     struct ms_call c = coded(typed(a_call(123.456, 789.012, MS_REPLIED), 0x027, 0), 0, 1234567890123LL);
     for (int i = 0; i < 3000; i++) { c.ctid = 1 + i; batch_add_call(b, &c, n, &INFO); }
 
-    struct batch_src src = { NULL, n, &INFO, NULL, 0 };
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
     size_t len = 0;
     char *t = batch_build(b, SEC(101), &src, &len);
     CHECK(t != NULL);
@@ -843,6 +844,371 @@ static void test_batch_stays_under_the_server_limit(void)       /* the server re
     }
     free(t);
     batch_free(b);
+    names_free(n);
+}
+
+/* ---------------------------------------------------------------- chains and deadlocks on the wire */
+
+/* A call with its place in a chain, as the tracker hands it out. */
+static struct ms_call linked(struct ms_call c, uint64_t id, uint64_t parent, uint64_t root, int depth, int root_open)
+{
+    c.id = id; c.parent_id = parent; c.root_id = root; c.depth = depth; c.root_open = root_open;
+    return c;
+}
+
+static int ends_with(const char *text, const char *end)
+{
+    size_t tl = strlen(text), el = strlen(end);
+    return tl >= el && strcmp(text + tl - el, end) == 0;
+}
+
+static int count_text(const char *text, const char *what)   /* how often `what` is in text */
+{
+    int n = 0;
+    for (const char *p = text; (p = strstr(p, what)) != NULL; p += strlen(what)) n++;
+    return n;
+}
+
+static void test_call_json_has_the_link(void)     /* five keys say where a call stands in its chain */
+{
+    struct names *n = demo_names();
+    struct buf b;
+    buf_init(&b);
+
+    struct ms_call in = linked(coded(typed(a_call(0.2, 50.0, MS_REPLIED), 0x200, 0), 0, 0), 815, 812, 812, 1, 1);
+    call_json(&b, &in, n, &INFO, 0);              /* the --json line */
+    CHECK(ends_with(buf_text(&b), ",\"errno\":null,\"error\":null,\"id\":815,\"parent\":812,\"root\":812,\"guess\":false,\"handed\":false}"));
+    CHECK(is_json(buf_text(&b)));
+    buf_reset(&b);
+    call_json(&b, &in, n, &INFO, 1);              /* a batch's line: the same keys, before the two words */
+    CHECK(ends_with(buf_text(&b), ",\"error\":null,\"id\":815,\"parent\":812,\"root\":812,\"guess\":false,\"handed\":false,"
+                                  "\"show_type\":\"0x200\",\"show_result\":\"ok\"}"));
+
+    struct ms_call top = linked(a_call(2.0, 50.0, MS_REPLIED), 812, 0, 812, 0, 0);
+    top.handed = 1;                               /* another thread answered it */
+    buf_reset(&b);
+    call_json(&b, &top, n, &INFO, 0);
+    CHECK(ends_with(buf_text(&b), ",\"id\":812,\"parent\":null,\"root\":812,\"guess\":false,\"handed\":true}"));   /* a top call has no parent */
+
+    in.guess = 1;
+    buf_reset(&b);
+    call_json(&b, &in, n, &INFO, 0);
+    CHECK(ends_with(buf_text(&b), ",\"id\":815,\"parent\":812,\"root\":812,\"guess\":true,\"handed\":false}"));
+    CHECK(is_json(buf_text(&b)));
+    buf_free(&b);
+    names_free(n);
+}
+
+/* The lines of one tree, kept as a unit: "T<i>.0", "T<i>.1", ... Its top call took top_ms. */
+static void keep_tree(struct notable *n, int i, double top_ms, int lines, uint64_t cut)
+{
+    struct ms_call c = a_call(0.0, top_ms, MS_REPLIED);
+    c.t_end = SEC(100) + MS(i);
+    c.t_send = c.t_end - MS(top_ms);
+    c.t_recv = c.t_send;
+    char text[256];
+    int  len = 0;
+    for (int k = 0; k < lines; k++) len += snprintf(text + len, sizeof(text) - (size_t)len, "%sT%d.%d", k > 0 ? "\n" : "", i, k);
+    notable_keep_tree(n, &c, text, (size_t)len, (size_t)lines, cut);
+}
+
+static void test_notable_tree_is_kept_whole(void)
+{
+    struct notable *n = notable_new(MS(10));
+    const char *const *lines = NULL;
+    uint64_t left = 99;
+    keep_numbered(n, 1, 20.0, 0);
+    keep_tree(n, 2, 60.0, 3, 0);
+    keep_numbered(n, 3, 30.0, 0);
+    size_t got = notable_take(n, &lines, &left);
+    CHECK_EQ(got, 3);                             /* three units: a line, a tree, a line */
+    CHECK_EQ(left, 0);
+    if (lines != NULL && got == 3) {
+        CHECK_STR(lines[0], "L1");
+        CHECK_STR(lines[1], "T2.0\nT2.1\nT2.2");   /* the tree's lines stay together, the top call first */
+        CHECK_STR(lines[2], "L3");
+    }
+    notable_free(n);
+}
+
+static void test_notable_tree_that_does_not_fit_is_counted(void)   /* the limit of 200 counts lines, and half a tree is never sent */
+{
+    struct notable *n = notable_new(MS(10));
+    const char *const *lines = NULL;
+    uint64_t left = 0;
+
+    for (int i = 0; i < 199; i++) keep_numbered(n, i, 100.0 + i, 0);   /* 199 lines; the fastest took 100 ms */
+    keep_tree(n, 300, 50.0, 3, 0);                /* 3 lines, room for 1, and faster than all: left out whole */
+    keep_tree(n, 301, 900.0, 3, 0);               /* slower than all: the two fastest lines go to make room */
+    keep_tree(n, 302, 950.0, 2, 236);             /* a tree of 238 calls, cut to its 2 slowest by the caller */
+    size_t got = notable_take(n, &lines, &left);
+    CHECK_EQ(got, 197);
+    CHECK_EQ(left, 3 + 2 + 2 + 236);
+    if (lines != NULL && got == 197) {
+        CHECK_STR(lines[0], "L4");                /* L0 to L3 went */
+        CHECK_STR(lines[195], "T301.0\nT301.1\nT301.2");
+        CHECK_STR(lines[196], "T302.0\nT302.1");
+    }
+
+    for (int i = 0; i < 100; i++) keep_tree(n, i, 500.0 - i, 3, 0);    /* 300 lines in trees of 3: 66 trees fit */
+    CHECK_EQ(notable_take(n, &lines, &left), 66);
+    CHECK_EQ(left, 34 * 3);
+    notable_free(n);
+}
+
+static void test_batch_sends_a_tree_whole(void)   /* a slow top call arrives with the fast calls inside it */
+{
+    struct names *n = demo_names();
+    struct batch *b = batch_new("car-2", "r1", 10, MS(10));
+    batch_due(b, SEC(2670));
+
+    struct ms_call in = linked(coded(typed(a_call(0.1, 2.9, MS_REPLIED), 0x102, 0), 0, 64), 2, 1, 1, 1, 1);   /* 3 ms, inside call 1 */
+    in.cpid = S; in.spid = S2; in.stid = 5;
+    struct ms_call other = linked(coded(typed(a_call(0.012, 0.085, MS_REPLIED), 0x102, 0), 0, 64), 3, 0, 3, 0, 0);   /* a fast call of its own */
+    other.spid = S2; other.stid = 5;
+    struct ms_call top = linked(coded(typed(a_call(2.0, 50.0, MS_REPLIED), 0x200, 0), 0, 0), 1, 0, 1, 0, 0);    /* 52 ms */
+
+    batch_add_call(b, &in, n, &INFO);             /* it ends first, and waits for its top call */
+    batch_add_call(b, &other, n, &INFO);
+    batch_add_call(b, &top, n, &INFO);
+
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
+    size_t len = 0;
+    char *t = batch_build(b, SEC(2676), &src, &len);
+    CHECK(t != NULL);
+    if (t != NULL) {
+        CHECK(every_line_is_json(t));
+        CHECK_EQ(count_lines(t, "{\"k\":\"call\""), 2);          /* the slow call and the fast one inside it; not the other */
+        CHECK(strstr(nth_line(t, "{\"k\":\"call\"", 0), "\"total_us\":52000,") != NULL);          /* the top call first */
+        CHECK(strstr(nth_line(t, "{\"k\":\"call\"", 0), ",\"id\":1,\"parent\":null,\"root\":1,") != NULL);
+        CHECK(strstr(nth_line(t, "{\"k\":\"call\"", 1), "\"total_us\":3000,") != NULL);
+        CHECK(strstr(nth_line(t, "{\"k\":\"call\"", 1), ",\"id\":2,\"parent\":1,\"root\":1,\"guess\":false,\"handed\":false,\"show_type\":\"write\"") != NULL);
+        CHECK(strstr(t, "\"calls_left_out\":0,") != NULL);
+        CHECK_EQ(calls_in_sum_rows(t), 3);                      /* the summary counts every call, as before */
+    }
+    free(t);
+    batch_free(b);
+    names_free(n);
+}
+
+static void test_batch_fast_tree_is_not_sent(void)   /* a tree is sent when one of its calls is slow or got no reply */
+{
+    struct names *n = demo_names();
+    struct batch *b = batch_new("car-2", "r1", 10, MS(10));
+    batch_due(b, SEC(2670));
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
+    size_t len = 0;
+
+    struct ms_call in = linked(a_call(0.1, 2.9, MS_REPLIED), 2, 1, 1, 1, 1);
+    in.cpid = S; in.spid = S2; in.stid = 5;
+    struct ms_call top = linked(a_call(1.0, 4.0, MS_REPLIED), 1, 0, 1, 0, 0);      /* 5 ms: not slow */
+    batch_add_call(b, &in, n, &INFO);
+    batch_add_call(b, &top, n, &INFO);
+    char *t = batch_build(b, SEC(2676), &src, &len);
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 0);
+    CHECK(t != NULL && calls_in_sum_rows(t) == 2);
+    free(t);
+
+    in = linked(a_call(0, 0.5, MS_UNBLOCKED), 12, 11, 11, 1, 1);                  /* the call inside got no reply */
+    in.cpid = S; in.spid = S2; in.stid = 0; in.t_recv = 0;
+    top = linked(a_call(1.0, 4.0, MS_REPLIED), 11, 0, 11, 0, 0);
+    batch_add_call(b, &in, n, &INFO);
+    batch_add_call(b, &top, n, &INFO);
+    t = batch_build(b, SEC(2677), &src, &len);
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 2);                   /* so the whole tree goes */
+    CHECK(t != NULL && strstr(nth_line(t, "{\"k\":\"call\"", 0), ",\"id\":11,\"parent\":null,") != NULL);
+    free(t);
+    batch_free(b);
+    names_free(n);
+}
+
+static void test_batch_tail_keeps_each_call_at_its_end(void)   /* edge case: a chain ends during a live tail */
+{
+    struct names *n = demo_names();
+    struct batch *b = batch_new("car-2", "r1", 10, MS(10));
+    batch_due(b, SEC(2674));
+    batch_set_tail(b, 1);
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
+    size_t len = 0;
+
+    struct ms_call in = linked(a_call(0.1, 2.9, MS_REPLIED), 2, 1, 1, 1, 1);
+    in.cpid = S; in.spid = S2; in.stid = 5;
+    batch_add_call(b, &in, n, &INFO);
+    char *t = batch_build(b, SEC(2675), &src, &len);
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 1);                   /* it scrolls by now, not when its top call ends */
+    CHECK(t != NULL && strstr(t, ",\"id\":2,\"parent\":1,") != NULL);
+    free(t);
+
+    struct ms_call top = linked(a_call(2.0, 50.0, MS_REPLIED), 1, 0, 1, 0, 0);
+    batch_add_call(b, &top, n, &INFO);
+    t = batch_build(b, SEC(2676), &src, &len);
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 1);                   /* the top call alone: nothing is sent twice */
+    CHECK(t != NULL && strstr(t, ",\"id\":1,\"parent\":null,") != NULL);
+    free(t);
+    batch_free(b);
+    names_free(n);
+}
+
+static void test_batch_big_tree_keeps_its_slowest(void)   /* edge case: a tree of 300 calls with a slow top call */
+{
+    struct names *n = demo_names();
+    struct batch *b = batch_new("car-2", "r1", 10, MS(10));
+    batch_due(b, SEC(2670));
+    for (int i = 2; i <= 300; i++) {              /* 299 calls inside, 20 us to 3 ms */
+        struct ms_call in = linked(a_call(0, 0.01 * i, MS_REPLIED), (uint64_t)i, 1, 1, 1, 1);
+        in.cpid = S; in.spid = S2; in.stid = 5;
+        batch_add_call(b, &in, n, &INFO);
+    }
+    struct ms_call top = linked(a_call(2.0, 98.0, MS_REPLIED), 1, 0, 1, 0, 0);
+    batch_add_call(b, &top, n, &INFO);
+
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
+    size_t len = 0;
+    char *t = batch_build(b, SEC(2676), &src, &len);
+    CHECK(t != NULL);
+    if (t != NULL) {
+        CHECK_EQ(count_lines(t, "{\"k\":\"call\""), NOTABLE_TREE_MAX);
+        CHECK(strstr(t, "\"calls_left_out\":236,") != NULL);     /* 300 less 64 */
+        CHECK(strstr(nth_line(t, "{\"k\":\"call\"", 0), ",\"id\":1,\"parent\":null,") != NULL);   /* the top call is always in */
+        CHECK(strstr(t, ",\"id\":300,\"parent\":1,") != NULL);   /* the slowest inside it */
+        CHECK(strstr(t, ",\"id\":238,\"parent\":1,") != NULL);   /* the 63rd slowest */
+        CHECK(strstr(t, ",\"id\":237,\"parent\":1,") == NULL);
+        CHECK(strstr(t, ",\"id\":2,\"parent\":1,") == NULL);
+        CHECK_EQ(calls_in_sum_rows(t), 300);
+    }
+    free(t);
+    batch_free(b);
+    names_free(n);
+}
+
+static void test_batch_end_sends_what_is_kept(void)   /* a call is never kept for good for a top call that does not end */
+{
+    struct names *n = demo_names();
+    struct batch *b = batch_new("car-2", "r1", 1, MS(10));
+    batch_due(b, SEC(2674));
+    struct batch_src src = { NULL, n, &INFO, NULL, 0, NULL };
+    size_t len = 0;
+
+    struct ms_call slow = linked(a_call(1.0, 19.0, MS_REPLIED), 2, 1, 1, 1, 1);    /* 20 ms, inside a call that is still open */
+    slow.cpid = S; slow.spid = S2; slow.stid = 5;
+    struct ms_call fast = linked(a_call(0.1, 0.9, MS_REPLIED), 3, 1, 1, 1, 1);
+    fast.cpid = S; fast.spid = S2; fast.stid = 5;
+    batch_add_call(b, &slow, n, &INFO);
+    batch_add_call(b, &fast, n, &INFO);
+    char *t = batch_build(b, SEC(2675), &src, &len);
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 0);                   /* kept: its top call may still end */
+    free(t);
+
+    t = batch_build(b, SEC(2680), &src, &len);    /* five seconds after it ended: it goes alone */
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 1);
+    CHECK(t != NULL && strstr(t, ",\"id\":2,\"parent\":1,") != NULL);             /* the slow one; the fast one is only counted */
+    free(t);
+
+    slow.id = 5; slow.t_end += SEC(6); slow.t_send += SEC(6); slow.t_recv += SEC(6);
+    batch_add_call(b, &slow, n, &INFO);
+    batch_end(b);                                 /* the trace ends: nothing waits any longer */
+    t = batch_build(b, SEC(2681), &src, &len);
+    CHECK(t != NULL && count_lines(t, "{\"k\":\"call\"") == 1);
+    CHECK(t != NULL && strstr(t, ",\"id\":5,\"parent\":1,") != NULL);
+    free(t);
+    batch_free(b);
+    names_free(n);
+}
+
+static void test_batch_open_rows_have_the_link(void)
+{
+    struct names *n = demo_names();
+    struct tracker *tr = tracker_new(NULL, NULL);
+    feed(tr, MS_RUNNING, 0.5, 0, C, 1, 0, 0);
+    feed(tr, MS_SMSG, 1.0, 0, S, 0, 1, 0);                      /* demo_client sends to demo_server */
+    feed(tr, MS_BLOCKED, 1.1, 0, C, 1, 0, 0);
+    feed(tr, MS_RUNNING, 1.2, 0, S, 1, 0, 0);
+    feed(tr, MS_RMSG, 3.0, 0, S, 0, 1, 0);                      /* demo_server/1 has the message */
+    feed(tr, MS_SMSG, 4.0, 0, S2, 0, 2, 0);                     /* and sends to pipe, which does not take it */
+    feed(tr, MS_BLOCKED, 4.1, 0, S, 1, 0, 0);
+
+    struct batch *b = batch_new("car-2", "r1", 10, MS(10));
+    batch_due(b, MS(0.5));
+    struct batch_src src = { tr, n, &INFO, NULL, 0, NULL };
+    size_t len = 0;
+    char *t = batch_build(b, MS(100), &src, &len);
+    CHECK(t != NULL);
+    if (t != NULL) {
+        CHECK(every_line_is_json(t));
+        CHECK_EQ(count_lines(t, "{\"k\":\"open\""), 2);
+        CHECK(strstr(t, "{\"k\":\"open\",\"client\":\"demo_client\",\"ctid\":1,\"server\":\"demo_server\",\"age_us\":99000,\"received\":true,"
+                        "\"id\":1,\"parent\":null,\"root\":1,\"stid\":1,\"deadlock\":0}\n") != NULL);
+        CHECK(strstr(t, "{\"k\":\"open\",\"client\":\"demo_server\",\"ctid\":1,\"server\":\"pipe\",\"age_us\":96000,\"received\":false,"
+                        "\"id\":2,\"parent\":1,\"root\":1,\"stid\":null,\"deadlock\":0}\n") != NULL);   /* made inside call 1; no thread has it */
+    }
+    free(t);
+    batch_free(b);
+    tracker_free(tr);
+    names_free(n);
+}
+
+static void look_for_deadlocks(struct deadlock *d, struct tracker *tr)
+{
+    struct ms_open o[128];
+    size_t k = tracker_open(tr, o, 128);
+    deadlock_check(d, o, k < 128 ? k : 128, tracker_now(tr));
+}
+
+static void test_batch_deadlock_rows_come_first(void)   /* the limit of 100 rows never cuts a deadlock off */
+{
+    enum { OTHER = 999 };                         /* a server msgscope has seen no thread of: never part of a deadlock */
+    struct names *n = demo_names();
+    struct tracker *tr = tracker_new(NULL, NULL);
+    struct deadlock *d = deadlock_new(NULL, NULL);
+
+    for (int i = 1; i <= 110; i++) {              /* 110 calls blocked since the start */
+        feed(tr, MS_RUNNING, 0.01 * i, 1, C2, i, 0, 0);
+        feed(tr, MS_SMSG, 0.01 * i + 0.001, 1, OTHER, 0, 100 + i, 0);
+        feed(tr, MS_BLOCKED, 0.01 * i + 0.002, 1, C2, i, 0, 0);
+    }
+    /* At 65 s: demo_client waits on demo_server, demo_server on pipe, pipe on demo_server. One thread each. */
+    feed(tr, MS_RUNNING, 65000.0, 0, C, 1, 0, 0);
+    feed(tr, MS_SMSG,    65000.1, 0, S, 0, 1, 0);
+    feed(tr, MS_BLOCKED, 65000.2, 0, C, 1, 0, 0);
+    feed(tr, MS_RUNNING, 65000.3, 0, S, 1, 0, 0);
+    feed(tr, MS_RMSG,    65000.4, 0, S, 0, 1, 0);
+    feed(tr, MS_SMSG,    65001.0, 0, S2, 0, 2, 0);
+    feed(tr, MS_BLOCKED, 65001.1, 0, S, 1, 0, 0);
+    feed(tr, MS_RUNNING, 65001.2, 0, S2, 1, 0, 0);
+    feed(tr, MS_RMSG,    65001.3, 0, S2, 0, 2, 0);
+    feed(tr, MS_SMSG,    65002.0, 0, S, 0, 3, 0);
+    feed(tr, MS_BLOCKED, 65002.1, 0, S2, 1, 0, 0);
+    look_for_deadlocks(d, tr);
+    feed(tr, MS_RUNNING, 66500.0, 1, SELF, 1, 0, 0);
+    look_for_deadlocks(d, tr);                    /* still there a second later: the alarm */
+    CHECK_EQ(deadlock_active(d), 1);
+    feed(tr, MS_RUNNING, 70000.0, 1, SELF, 1, 0, 0);
+
+    struct batch *b = batch_new("car-2", "r1", 10, SEC(60));    /* "slow" is a minute here: the deadlock is 5 s old */
+    batch_due(b, MS(1));
+    struct batch_src src = { tr, n, &INFO, NULL, 0, d };
+    size_t len = 0;
+    char *t = batch_build(b, SEC(70), &src, &len);
+    CHECK(t != NULL);
+    if (t != NULL) {
+        CHECK(every_line_is_json(t));
+        CHECK_EQ(count_lines(t, "{\"k\":\"open\""), BATCH_MAX_OPEN);
+        CHECK_EQ(count_text(t, ",\"deadlock\":1}\n"), 3);        /* its three calls, young as they are */
+        for (int i = 0; i < 3; i++) CHECK(ends_with(nth_line(t, "{\"k\":\"open\"", i), ",\"deadlock\":1}"));   /* and first */
+        CHECK(ends_with(nth_line(t, "{\"k\":\"open\"", 3), ",\"deadlock\":0}"));
+        CHECK(strstr(t, "{\"k\":\"open\",\"client\":\"pipe\",\"ctid\":1,\"server\":\"demo_server\",\"age_us\":4998000,\"received\":false,") != NULL);
+        CHECK_EQ(count_text(t, "\"client\":\"sh\""), BATCH_MAX_OPEN - 3);
+    }
+    free(t);
+
+    struct batch_src plain = { tr, n, &INFO, NULL, 0, NULL };   /* nobody watches for deadlocks: no mark, and the age rule alone */
+    t = batch_build(b, SEC(71), &plain, &len);
+    CHECK(t != NULL && count_text(t, ",\"deadlock\":1}") == 0);
+    CHECK(t != NULL && count_text(t, "\"client\":\"demo_client\"") == 0);
+    free(t);
+    batch_free(b);
+    deadlock_free(d);
+    tracker_free(tr);
     names_free(n);
 }
 
@@ -867,5 +1233,15 @@ int main(void)
     RUN(test_batch_tail_mode);
     RUN(test_batch_switch_tail_ends_the_interval);
     RUN(test_batch_stays_under_the_server_limit);
+    RUN(test_call_json_has_the_link);
+    RUN(test_notable_tree_is_kept_whole);
+    RUN(test_notable_tree_that_does_not_fit_is_counted);
+    RUN(test_batch_sends_a_tree_whole);
+    RUN(test_batch_fast_tree_is_not_sent);
+    RUN(test_batch_tail_keeps_each_call_at_its_end);
+    RUN(test_batch_big_tree_keeps_its_slowest);
+    RUN(test_batch_end_sends_what_is_kept);
+    RUN(test_batch_open_rows_have_the_link);
+    RUN(test_batch_deadlock_rows_come_first);
     return T_DONE("test_batch");
 }

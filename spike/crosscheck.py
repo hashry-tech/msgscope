@@ -98,6 +98,8 @@ mine, unblocked = set(), 0
 my_type, my_result = {}, {}
 for line in out.stdout.splitlines():
     j = json.loads(line)
+    if 'event' in j:                     # a deadlock alarm, not a call
+        continue
     if j['result'] == 'unblocked':
         unblocked += 1
         continue
